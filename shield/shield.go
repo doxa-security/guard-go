@@ -12,6 +12,15 @@
 // The guard checks EVERY request, signed-in users included: an attacker may hold valid or phished
 // credentials, or simply register an account, so there is no "authenticated" exemption. The rules
 // look for attack tools, secret files, attack strings and floods of sign-in attempts, logged in or not.
+//
+// It also reads what a request carries, such as a form, JSON or a webhook, and looks for attacks there: the first 1 MB before
+// your handler starts, and the rest as your handler reads it. A request over the app's size limit is refused: 50 MB, unless
+// the dashboard or Config.Size says otherwise.
+// That happens inside the app: only the short piece that gives an attack away is sent to Doxa. An attack there refuses that request and never
+// bans the address. Your handlers still read every byte from r.Body.
+//
+// While the owner has the business check on, Doxa also gets a summary of requests and their answers, without passwords, keys,
+// tokens, card data or what people write: see the README and Options.NoBusinessCheck.
 package shield
 
 import (
@@ -27,11 +36,11 @@ import (
 	guard "github.com/doxa-security/guard-go"
 )
 
-// Version is the turnkey module version. It is not a published tag; it marks the source revision.
-const Version = "0.1.0"
+// Version is the version of this module, the same as its tag: v1.1.0.
+const Version = "1.1.0"
 
 // defaultEventLog is where findings are written when no Report sink is given. Events carry no query
-// string, body or cookies. `doxa shield report` reads this file. With an app key they also go to Doxa.
+// string, body or cookies, but for the piece that gives an attack away. `doxa shield report` reads this file. With an app key they also go to Doxa.
 const defaultEventLog = ".doxa/shield-events.jsonl"
 
 // refreshEvery is how often the rules are asked for again, plus up to a tenth at random.
@@ -53,6 +62,10 @@ type Options struct {
 	DoxaURL string
 	Keys    []guard.BuiltinKey
 
+	// NoBusinessCheck keeps the business check off here, whatever the app's Shield tab at Doxa says. Left false, it follows
+	// the switch there, which is on by default.
+	NoBusinessCheck bool
+
 	// Mode is "enforce" (block) or "shadow" (record only, never block). When set, here or in Config or ConfigPath
 	// (this one first), it wins over the dashboard's both ways: rules from Doxa can neither turn blocking on nor
 	// off. With no mode anywhere Shield blocks; with an app key as well, it only watches until the first verified
@@ -66,7 +79,7 @@ type Options struct {
 	// Allow opts path prefixes out of guarding. It is empty by default: the whole site is guarded, sign-in,
 	// webhooks, payments and media included. Add one only to clear a false positive on a path. "/api/payments"
 	// covers "/api/payments/charge" but not "/api/payments-admin", and a path written to look allowed, such as
-	// "/admin/..%2fapi/payments", is guarded. "/" leaves the whole site unguarded; an empty entry is ignored.
+	// "/admin/..%2fapi/payments", is guarded. What a request to such a path carries is not read. "/" leaves the whole site unguarded; an empty entry is ignored.
 	Allow []string
 
 	// TrustProxy says whether to read the client IP from X-Forwarded-For. nil means true. Set it to false
@@ -139,6 +152,27 @@ func (g gate) CheckRequest(r guard.Request) guard.Decision {
 	d := g.Checker.CheckRequest(r)
 	d.Block = d.Block && g.enforce
 	return d
+}
+
+// Follow judges what comes after the start of a request, when the guard can.
+func (g gate) Follow(r guard.Request) *guard.Following {
+	can, ok := g.Checker.(guard.Follower)
+	if !ok {
+		return nil
+	}
+	f := can.Follow(r)
+	if !g.enforce {
+		f.OnlyWatch()
+	}
+	return f
+}
+
+// Watching is for the business check, when the guard has one.
+func (g gate) Watching() *guard.ExchangeSender {
+	if can, ok := g.Checker.(guard.Watcher); ok {
+		return can.Watching()
+	}
+	return nil
 }
 
 type shield struct {
@@ -257,11 +291,15 @@ func (s *shield) connect(cfg guard.Config, managed bool, key string, sink func(g
 	live.AllowRemoteEnforce = managed
 	live.MaxAgeMs = (7 * 24 * time.Hour).Milliseconds()
 	live.OnError = func(msg string) { warn("doxa shield: " + msg) }
+	if !opts.NoBusinessCheck {
+		live.Exchanges = guard.NewExchangeSender(guard.CloudExchangesURL(host), key, live.Business)
+	}
 	live.Start(refreshEvery)
 	s.checker = live
 	onClose(func(ctx context.Context) {
 		live.Flush()
 		reporter.Flush(ctx)
+		live.Exchanges.Flush(ctx)
 	})
 	return s
 }

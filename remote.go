@@ -79,7 +79,10 @@ type LiveGuard struct {
 	AllowRemoteEnforce bool   // the bundle decides the mode, both ways: enforce and shadow
 	MaxAgeMs           int64  // refuse a bundle older than this (0 = no limit)
 	OnError            func(string)
-	Client             *http.Client
+	// Exchanges, when set, hands the business check what it looks at, while the rules in force have that on. Set it before
+	// the guard is used.
+	Exchanges *ExchangeSender
+	Client    *http.Client
 
 	fetching sync.Mutex // one fetch at a time
 
@@ -228,6 +231,12 @@ func (l *LiveGuard) App() string {
 // Mode is the mode ("shadow" or "enforce") of the rules in force.
 func (l *LiveGuard) Mode() string { return l.current().Mode() }
 
+// Business says whether the rules in force have the business check on.
+func (l *LiveGuard) Business() bool { return l.current().Business() }
+
+// Watching is for the middleware: see Watcher.
+func (l *LiveGuard) Watching() *ExchangeSender { return l.Exchanges }
+
 func (l *LiveGuard) say(msg string) {
 	if l.OnError == nil {
 		return
@@ -291,6 +300,9 @@ func (l *LiveGuard) Flush() { l.current().Flush() }
 
 // CheckRequest uses the rules in force.
 func (l *LiveGuard) CheckRequest(r Request) Decision { return l.current().CheckRequest(r) }
+
+// Follow uses the rules in force.
+func (l *LiveGuard) Follow(r Request) *Following { return l.current().Follow(r) }
 
 // Record uses the rules in force.
 func (l *LiveGuard) Record(r Request, status int, took time.Duration, d Decision) {

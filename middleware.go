@@ -46,6 +46,10 @@ func VisitorAddress(r *http.Request, proxies int) string {
 // MiddlewareFrom is Middleware with your own way to find the visitor's address. A panic in address or in the checker
 // lets the request through, and fault, when given, is told of it. The app's own panics are left alone: they count as a
 // 500 and go on to whoever handles them.
+//
+// It looks for attacks in what a request carries: the first 1 MB before the app starts, and the rest as the app reads it from
+// r.Body. The app gets every byte, unless there is an attack in the rest or it is over the limit in the rules: then reading
+// fails as if the visitor had left, and the visitor gets the block page when the app has not begun to answer.
 func MiddlewareFrom(c Checker, next http.Handler, address func(*http.Request) string, fault func(any)) http.Handler {
 	safely := func(f func()) (ok bool) {
 		defer func() {
@@ -60,22 +64,50 @@ func MiddlewareFrom(c Checker, next http.Handler, address func(*http.Request) st
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req Request
 		var d Decision
+		var long *longBody
+		// net/http looks here for how much is still to come. Without its own body it would first wait for more of it.
+		defer func(body io.ReadCloser) { r.Body = body }(r.Body)
 		if !safely(func() {
 			path, query := RequestTarget(r)
 			req = Request{IP: address(r), Method: r.Method, Path: path, Query: query, UserAgent: r.UserAgent(), AcceptLanguage: r.Header.Get("Accept-Language")}
-			d = c.CheckRequest(req)
+			d, long = judge(c, r, &req)
 		}) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		if d.Block {
-			writeBlock(w, d)
+			turnAway(w, r, d)
 			safely(func() { c.Record(req, d.Status, 0, d) })
+			letFinish(w, r, r.Body)
 			return
 		}
-		a := &answer{ResponseWriter: w}
+		a := &answer{ResponseWriter: w, r: r, long: long}
+		if long != nil {
+			a.headers = w.Header().Clone()
+		}
+		var exchanges *ExchangeSender
+		var told exchangeSeen
+		safely(func() {
+			if can, ok := c.(Watcher); ok && can.Watching().watches(req.Method, req.Path) {
+				told = newExchangeSeen(r, req)
+				told.answer = &exchangeAnswer{}
+				exchanges, a.copy = can.Watching(), told.answer
+			}
+		})
+		req.Body = "" // judged; nothing below has a use for it
 		started, returned := time.Now(), false
 		defer func() {
+			if a.refused() {
+				defer letFinish(w, r, long.rest)
+			}
+			if long != nil {
+				long.stop()
+				if late := long.late.Load(); late != nil {
+					if d = *late; d.Block {
+						a.status = d.Status // also when the app had begun to answer: it was cut off
+					}
+				}
+			}
 			switch {
 			case a.status != 0 || a.hijacked: // what the visitor got; of a hijacked connection only the app knows
 			case returned:
@@ -84,7 +116,12 @@ func MiddlewareFrom(c Checker, next http.Handler, address func(*http.Request) st
 				a.status = http.StatusInternalServerError
 			}
 			req.Bytes = &a.bytes
-			safely(func() { c.Record(req, a.status, time.Since(started), d) })
+			took := time.Since(started)
+			safely(func() { c.Record(req, a.status, took, d) })
+			if exchanges != nil && !d.Block && !a.hijacked && a.status != http.StatusSwitchingProtocols {
+				told.status, told.took = a.status, took
+				safely(func() { exchanges.see(told) })
+			}
 		}()
 		next.ServeHTTP(a.writer(), r)
 		returned = true
@@ -130,12 +167,23 @@ type answer struct {
 	status   int
 	bytes    int64
 	hijacked bool
+	copy     *exchangeAnswer // for the business check, while that is on
+
+	// For a long request: see refused.
+	r       *http.Request
+	long    *longBody
+	headers http.Header // as they were before the app
+	paged   bool        // the visitor has the block page
 }
 
 func (a *answer) WriteHeader(code int) {
+	if a.refused() {
+		return
+	}
 	// 100 to 199 only announce the answer, except 101, which is one.
 	if a.status == 0 && (code >= 200 || code == http.StatusSwitchingProtocols) {
 		a.status = code
+		a.copy.begin(a.Header())
 	}
 	a.ResponseWriter.WriteHeader(code)
 }
@@ -143,20 +191,28 @@ func (a *answer) WriteHeader(code int) {
 func (a *answer) sent() {
 	if a.status == 0 {
 		a.status = http.StatusOK
+		a.copy.begin(a.Header())
 	}
 }
 
 func (a *answer) Write(b []byte) (int, error) {
+	if a.refused() {
+		return len(b), nil // an app that answers with an error must not fail over it
+	}
 	a.sent()
 	n, err := a.ResponseWriter.Write(b)
 	a.bytes += int64(n)
+	a.copy.keep(b[:max(n, 0)])
 	return n, err
 }
 
 // ReadFrom keeps the fast way to send a file when the real writer has one; io.Copy does without when it has not.
 func (a *answer) ReadFrom(src io.Reader) (int64, error) {
+	if a.refused() {
+		return io.Copy(io.Discard, src)
+	}
 	a.sent()
-	n, err := io.Copy(a.ResponseWriter, src)
+	n, err := a.copy.readFrom(a.ResponseWriter, src)
 	a.bytes += n
 	return n, err
 }
@@ -168,6 +224,9 @@ type flusher struct{ to *answer }
 
 func (f flusher) Flush() { _ = f.FlushError() }
 func (f flusher) FlushError() error {
+	if f.to.refused() {
+		return nil
+	}
 	f.to.sent()
 	return http.NewResponseController(f.to.ResponseWriter).Flush()
 }
@@ -178,6 +237,9 @@ type hijacker struct {
 }
 
 func (h hijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h.to.refused() {
+		return nil, nil, http.ErrHijacked
+	}
 	c, rw, err := h.real.Hijack()
 	h.to.hijacked = err == nil
 	return c, rw, err

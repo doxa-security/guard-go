@@ -52,6 +52,19 @@ var AttackPatterns = []namedPattern{
 	{"null_byte", regexp.MustCompile(`(?i)\x00`)},
 }
 
+// BodyPatterns: Attack strings in what a request carries, such as a form, JSON or a webhook, in this order: the basic list, until Doxa Cloud sends the full one.
+var BodyPatterns = []namedPattern{
+	{"sql_injection", regexp.MustCompile(`(?i)(\bunion\b\s+(all\s+)?select\b\s+(null\b|\*|\d|[\w.,() ]{1,200}\bfrom\b))|(\b(or|and)\b\s*[\x27\x22]?\d+[\x27\x22]?\s*=\s*[\x27\x22]?\d+)|(\x27\s*(or|and)\s*\x27[^\x27]{0,100}\x27\s*=\s*\x27)|(\x27\s*--\s*([\x22&]|$))|(;\s*drop\s+table\b)`)},
+	{"script_injection", regexp.MustCompile(`(?i)(<\s*script\b)|(<[^<>]*\bon(error|load)\s*=)`)},
+	{"command_injection", regexp.MustCompile(`(?i)(\$\((id|whoami|cat|curl|wget)\b)|(/bin/(ba)?sh\s+-)`)},
+	{"path_traversal", regexp.MustCompile(`(?i)\.\.[/\\](etc|proc|windows)\b`)},
+	{"template_injection", regexp.MustCompile(`(?i)\$\{\s*jndi\s*:`)},
+	{"nosql_injection", regexp.MustCompile(`(?i)[\x22\x27]\s*:\s*\{\s*[\x22\x27]\$(ne|gt|regex)[\x22\x27]`)},
+}
+
+// signInName: The name of a page to sign in, sign up or enter a code, wherever it is: matched against each part of the path.
+var signInName = regexp.MustCompile(`(?i)^([a-z0-9_-]*(log|sign)[_-]?(in|on|up)|register|otp|totp|mfa|2fa|verify[_-](code|otp)|(forgot|reset)[_-]?password|password[_-](reset|forgot))(\.[a-z]{2,5})?$`)
+
 // harmless404: Pages not found that every site gets from ordinary browsers; never counted.
 var harmless404 = regexp.MustCompile(`(?i)(/favicon\.ico|/apple-touch-icon[\w-]*\.png|\.map|/robots\.txt|/sitemap[\w-]*\.xml|/manifest\.(json|webmanifest)|/\.well-known/|/ads\.txt|/browserconfig\.xml)$`)
 

@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,10 +65,27 @@ type Config struct {
 	Record     string      `json:"record,omitempty"`
 	Sample     *float64    `json:"sample,omitempty"`
 	Signatures *Signatures `json:"signatures,omitempty"`
+	// Size is the largest request the app takes; nil means 50 MB, and larger ones are refused.
+	Size *SizeLimit `json:"size,omitempty"`
+	// Business turns on the business check (exchange.go). Only the app's signed rules from Doxa have a use for it.
+	Business bool `json:"business,omitempty"`
 
 	// What attacks look like, set only from a bundle Doxa signed; nil means the basic lists.
 	patterns *patterns
 }
+
+// SizeLimit is the largest request the app takes. All of a request up to here is looked through; a larger one is refused, or
+// only reported.
+type SizeLimit struct {
+	MaxMB int    `json:"maxMb"` // 1 to 10240
+	Over  string `json:"over"`  // "block" or "report"
+}
+
+var defaultSize = SizeLimit{MaxMB: 50, Over: "block"}
+
+// sizeRule is what an event about a request's size says instead of a rule. Any visitor may send a large file, so it never
+// leads to a ban.
+var sizeRule = Rule{ID: "request-size", Reason: "Requests larger than this app takes"}
 
 // Event is what a rule caught. Action is "would_block" in shadow mode, "blocked" in enforce mode, and "error" with
 // RuleID "guard:error" when the guard itself failed and let the request through.
@@ -80,6 +98,9 @@ type Event struct {
 	Path   string `json:"path"`
 	Reason string `json:"reason"`
 	Detail string `json:"detail,omitempty"`
+	// Matched is the piece of the request that gives an attack away, at most 80 characters, with secrets, numbers and email
+	// addresses hidden.
+	Matched string `json:"matched,omitempty"`
 	// Tool is the friendly name of a recognised attack tool, such as "sqlmap" or "OWASP ZAP".
 	Tool string `json:"tool,omitempty"`
 	// Count is how many requests this stands for, when it is a sum: what a banned address was refused. 0 means one.
@@ -104,8 +125,8 @@ type Request struct {
 	IP, Method, Path, Query, UserAgent, AcceptLanguage string
 	// Bytes is for Record: how long the app's answer was, nil when that is not known.
 	Bytes *int64
-	// Body is looked through for attack strings when it is given. The middleware never reads bodies, because that would
-	// break streaming and uploads.
+	// Body is what the request carries, as text: looked through for attacks. An event holds only the piece that gives one away. An attack there refuses this
+	// request and never bans the address. The middleware fills it in, and the app still gets every byte.
 	Body string
 }
 
@@ -115,6 +136,7 @@ type Decision struct {
 	Status     int
 	RetryAfter int
 	Event      *Event
+	matched    string
 }
 
 var (
@@ -283,6 +305,9 @@ func Validate(cfg Config) []string {
 			}
 		}
 	}
+	if s := cfg.Size; s != nil && (s.MaxMB < 1 || s.MaxMB > 10_240 || s.Over != "block" && s.Over != "report") {
+		problems = append(problems, `size must have maxMb, a whole number from 1 to 10240, and over, "block" or "report".`)
+	}
 	return problems
 }
 
@@ -379,6 +404,7 @@ type counter struct {
 // Guard checks requests against the rules.
 type Guard struct {
 	cfg      Config
+	size     SizeLimit
 	prefixes map[string][]netip.Prefix
 	paths    map[string][]string  // each rule's path prefixes, as MatchPath reads them
 	until    map[string]time.Time // when a block_ip rule ends
@@ -403,7 +429,10 @@ func New(cfg Config, onEvent func(Event)) (*Guard, error) {
 	if problems := Validate(cfg); len(problems) > 0 {
 		return nil, fmt.Errorf("doxa guard config is not valid: %s", strings.Join(problems, " "))
 	}
-	g := &Guard{cfg: cfg, prefixes: map[string][]netip.Prefix{}, paths: map[string][]string{}, until: map[string]time.Time{}, tally: map[string]*Event{}, onEvent: onEvent, now: time.Now, rand: rand.Float64, counters: map[string]*list.Element{}, recent: list.New(), trackers: map[string]*behaviorTracker{}, stats: stats{byRule: map[string]*atomic.Int64{}}}
+	g := &Guard{cfg: cfg, size: defaultSize, prefixes: map[string][]netip.Prefix{}, paths: map[string][]string{}, until: map[string]time.Time{}, tally: map[string]*Event{}, onEvent: onEvent, now: time.Now, rand: rand.Float64, counters: map[string]*list.Element{}, recent: list.New(), trackers: map[string]*behaviorTracker{}, stats: stats{byRule: map[string]*atomic.Int64{sizeRule.ID: new(atomic.Int64)}}}
+	if cfg.Size != nil {
+		g.size = *cfg.Size
+	}
 	lists := basicPatterns()
 	if cfg.patterns != nil {
 		lists = *cfg.patterns
@@ -433,6 +462,9 @@ func (g *Guard) SetRecordSink(f func(RequestRecord)) { g.onRecord = f }
 // Mode is "shadow" or "enforce".
 func (g *Guard) Mode() string { return g.cfg.Mode }
 
+// Business says whether the rules have the business check on.
+func (g *Guard) Business() bool { return g.cfg.Business }
+
 // onPath reports whether a rule covers this path, by whole segments: /api covers /api/x but not /apikeys.
 func (g *Guard) onPath(r Rule, path string) bool {
 	path = MatchPath(path)
@@ -442,6 +474,18 @@ func (g *Guard) onPath(r Rule, path string) bool {
 		}
 	}
 	return false
+}
+
+// coversSignIn: a rule for both /login and /signin, as the starter's, is meant for sign-in wherever the app has it.
+func coversSignIn(r Rule) bool {
+	return slices.Contains(r.Paths, "/login") && slices.Contains(r.Paths, "/signin")
+}
+
+// isSignInPath reports whether this is a page to sign in, sign up or enter a code, wherever it is and whatever is before
+// its name: /api/admin-login, /en/login, /portal/sign-in.php. A list of whole paths always misses some.
+func isSignInPath(path string) bool {
+	parts := strings.Split(strings.Trim(MatchPath(path), "/"), "/")
+	return parts[0] == "sessions" || slices.ContainsFunc(parts, func(s string) bool { return signInName.MatchString(fold(s)) })
 }
 
 func underPath(path, prefix string) bool {
@@ -462,7 +506,7 @@ func (g *Guard) decide(r Rule, ip netip.Addr, ipOK bool, req Request) (*Decision
 		if v.banStarted != "" {
 			detail += "; " + v.banStarted
 		}
-		return &Decision{Block: true, Status: http.StatusForbidden}, detail, v.quiet
+		return &Decision{Block: true, Status: http.StatusForbidden, matched: v.matched}, detail, v.quiet
 	case "block_ip":
 		if end, ok := g.until[r.ID]; !ipOK || (ok && !end.After(g.now())) {
 			return nil, "", false
@@ -485,7 +529,7 @@ func (g *Guard) decide(r Rule, ip netip.Addr, ipOK bool, req Request) (*Decision
 		}
 		return nil, "", false
 	}
-	if (r.Method != "" && r.Method != req.Method) || !g.onPath(r, req.Path) {
+	if (r.Method != "" && r.Method != req.Method) || !(g.onPath(r, req.Path) || coversSignIn(r) && isSignInPath(req.Path)) {
 		return nil, "", false
 	}
 	key := r.ID + "|" + RateKey(ip, ipOK, req.IP)
@@ -549,31 +593,38 @@ func (g *Guard) CheckRequest(req Request) (decision Decision) {
 		if d == nil {
 			continue
 		}
-		g.stats.byRule[r.ID].Add(1)
-		action := "would_block"
-		if g.cfg.Mode == "enforce" {
-			action = "blocked"
-		}
-		e := Event{At: g.now().UTC().Format(time.RFC3339Nano), RuleID: r.ID, Action: action, IP: req.IP, Method: req.Method, Path: cut(req.Path, 200), Reason: r.Reason, Detail: detail}
-		if detail == "attack_tool" {
-			var list []string
-			if g.cfg.Signatures != nil {
-				list = g.cfg.Signatures.AttackTools
-			}
-			e.Tool = AttackTool(req.UserAgent, list)
-		}
-		if quiet {
-			g.addToTally(e)
-		} else {
-			g.emit(e)
-		}
-		if g.cfg.Mode == "enforce" {
-			d.Event = &e
-			return *d
-		}
-		return Decision{Event: &e}
+		return g.caught(r, *d, detail, quiet, false, req)
 	}
 	return Decision{}
+}
+
+// caught counts and reports what a rule caught, and says what to do. watch: only report it, whatever the mode.
+func (g *Guard) caught(r Rule, d Decision, detail string, quiet, watch bool, req Request) Decision {
+	enforce := g.cfg.Mode == "enforce" && !watch
+	g.stats.byRule[r.ID].Add(1)
+	action := "blocked"
+	if !enforce {
+		action = "would_block"
+		g.stats.watched.Add(1)
+	}
+	e := Event{At: g.now().UTC().Format(time.RFC3339Nano), RuleID: r.ID, Action: action, IP: req.IP, Method: req.Method, Path: cut(req.Path, 200), Reason: r.Reason, Detail: detail, Matched: d.matched}
+	if detail == "attack_tool" {
+		var list []string
+		if g.cfg.Signatures != nil {
+			list = g.cfg.Signatures.AttackTools
+		}
+		e.Tool = AttackTool(req.UserAgent, list)
+	}
+	if quiet {
+		g.addToTally(e)
+	} else {
+		g.emit(e)
+	}
+	if !enforce {
+		return Decision{Event: &e}
+	}
+	d.Event = &e
+	return d
 }
 
 func (g *Guard) emit(e Event) {
@@ -626,6 +677,7 @@ func (g *Guard) Flush() {
 
 type stats struct {
 	checked, errors atomic.Int64
+	watched         atomic.Int64             // caught, but only reported
 	byRule          map[string]*atomic.Int64 // one for each rule, made at the start
 }
 
@@ -650,11 +702,8 @@ func (g *Guard) Metrics() Metrics {
 			m.Matched += n
 		}
 	}
-	if g.cfg.Mode == "enforce" {
-		m.Blocked = m.Matched
-	} else {
-		m.WouldBlock = m.Matched
-	}
+	m.WouldBlock = min(g.stats.watched.Load(), m.Matched)
+	m.Blocked = m.Matched - m.WouldBlock
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	m.RateKeys = len(g.counters)
@@ -743,8 +792,8 @@ const BlockedBanner = "Secured by Doxa AI"
 // BlockPage is the formal page Shield returns on every block. Self-contained on purpose (inline CSS, no
 // external assets) because a blocked client cannot be expected to fetch anything else. Only fixed strings
 // go in: nothing from the request is echoed back. Byte-identical to the TypeScript guard's blockPage
-// (src/guard/index.ts) and every other Doxa guard. status is the HTTP status (429 for rate limits, 403
-// otherwise); any other value is treated as 403. Exported so turnkey adapters write the same page.
+// (src/guard/index.ts) and every other Doxa guard. status is the HTTP status (429 for rate limits, 413
+// for a request that is too large, 403 otherwise); 0 is treated as 403. Exported so turnkey adapters write the same page.
 func BlockPage(status int) string {
 	code := status
 	heading := "Access denied"
@@ -753,6 +802,9 @@ func BlockPage(status int) string {
 		code = 429
 		heading = "Too many requests"
 		detail = "Too many requests were received from your connection. Please wait a moment and try again."
+	} else if status == 413 {
+		heading = "File too large"
+		detail = "What you sent is larger than this site accepts. Please try a smaller file."
 	} else if code == 0 {
 		code = 403
 	}

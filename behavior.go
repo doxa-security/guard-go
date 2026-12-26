@@ -111,12 +111,11 @@ func cut(s string, n int) string {
 	return s
 }
 
-// Only this much of a query and a body is looked at, so that a huge request costs little. Of a path, this much from each
-// end: Go's server takes one of a megabyte, which no visitor sends.
+// Only this much of a query is looked at, so that a huge request costs little. Of a path, this much from each end: Go's
+// server takes one of a megabyte, which no visitor sends. What a request carries has its own limits (body.go).
 const (
 	maxPath  = 8_192
 	maxQuery = 8_192
-	maxBody  = 16_384
 )
 
 // A line break smuggled into an answer's headers. Looked for before decoding, which would turn it into real line breaks.
@@ -124,12 +123,13 @@ var crlf = regexp.MustCompile(`(?i)%0d%0a|%0a%0d|%0d%0d`)
 
 // patterns are the attack strings and secret files one guard looks for.
 type patterns struct {
-	attacks []namedPattern
+	attacks []namedPattern // in the address: the path and query
+	bodies  []namedPattern // in what the request carries: forms, JSON, webhooks
 	secrets []*regexp.Regexp
 }
 
 // basicPatterns are the best-known attacks. A connected app gets the full lists with its signed rules.
-func basicPatterns() patterns { return patterns{AttackPatterns, SecretPaths} }
+func basicPatterns() patterns { return patterns{AttackPatterns, BodyPatterns, SecretPaths} }
 
 const (
 	maxPatterns      = 500
@@ -138,11 +138,11 @@ const (
 
 var patternName = regexp.MustCompile(`^[a-z_]{1,40}$`)
 
-// readPatterns compiles the lists Doxa sent, {"attack": [[name, pattern], ...], "secret": [pattern, ...]}. It never
-// fails: what cannot be used is left out, and a list with nothing left stays the basic one, so that a bad pattern costs
-// neither the app's rules nor its protection.
+// readPatterns compiles the lists Doxa sent, {"attack": [[name, pattern], ...], "body": [[name, pattern], ...], "secret":
+// [pattern, ...]}. It never fails: what cannot be used is left out, and a list with nothing left stays the basic one, so
+// that a bad pattern costs neither the app's rules nor its protection.
 func readPatterns(raw json.RawMessage) patterns {
-	var sent struct{ Attack, Secret json.RawMessage }
+	var sent struct{ Attack, Body, Secret json.RawMessage }
 	_ = json.Unmarshal(raw, &sent)
 	entries := func(list json.RawMessage) (out []any) {
 		_ = json.Unmarshal(list, &out) // nothing when it is not a list
@@ -156,17 +156,20 @@ func readPatterns(raw json.RawMessage) patterns {
 		re, _ := regexp.Compile("(?i)" + s)
 		return re
 	}
-	var got patterns
-	for _, entry := range entries(sent.Attack) {
-		pair, _ := entry.([]any)
-		if len(pair) < 2 {
-			continue
+	named := func(list json.RawMessage) (out []namedPattern) {
+		for _, entry := range entries(list) {
+			pair, _ := entry.([]any)
+			if len(pair) < 2 {
+				continue
+			}
+			name, _ := pair[0].(string)
+			if re := compile(pair[1]); re != nil && patternName.MatchString(name) {
+				out = append(out, namedPattern{name, re})
+			}
 		}
-		name, _ := pair[0].(string)
-		if re := compile(pair[1]); re != nil && patternName.MatchString(name) {
-			got.attacks = append(got.attacks, namedPattern{name, re})
-		}
+		return out
 	}
+	got := patterns{attacks: named(sent.Attack), bodies: named(sent.Body)}
 	for _, entry := range entries(sent.Secret) {
 		if re := compile(entry); re != nil {
 			got.secrets = append(got.secrets, re)
@@ -176,34 +179,99 @@ func readPatterns(raw json.RawMessage) patterns {
 	if len(got.attacks) == 0 {
 		got.attacks = basic.attacks
 	}
+	if len(got.bodies) == 0 {
+		got.bodies = basic.bodies
+	}
 	if len(got.secrets) == 0 {
 		got.secrets = basic.secrets
 	}
 	return got
 }
 
-// AttackPattern names the attack a request carries, or "", by the basic list. Give the path and query as they were
+// AttackPattern names the attack in a request's address, or "", by the basic list. Give the path and query as they were
 // sent.
 func AttackPattern(path, query string) string { return basicPatterns().attack(path, query) }
 
 // IsSecretPath says whether a path asks for a file no public site should serve, by the basic list.
 func IsSecretPath(path string) bool { return basicPatterns().secret(path) }
 
-func (l patterns) attack(path, query string) string {
+func (l patterns) attack(path, query string) string { return l.attackIn(path, query).kind }
+
+func (l patterns) attackIn(path, query string) found {
 	raw := path + "?" + query
 	if strings.Contains(raw, "%00") {
-		return "null_byte"
+		return found{"null_byte", "%00"}
 	}
-	if crlf.MatchString(raw) {
-		return "crlf_injection"
+	if split := crlf.FindString(raw); split != "" {
+		return found{"crlf_injection", split}
 	}
-	text := fold(decodeAll(raw))
-	for _, p := range l.attacks {
-		if p.re.MatchString(text) {
-			return p.name
+	return firstFound(l.attacks, []string{fold(decodeAll(raw))})
+}
+
+// found is an attack in a request: its kind, and the piece of text that gives it away, as an event may hold it.
+type found struct{ kind, piece string }
+
+const (
+	maxPiece = 80  // how long a piece may be
+	maxLook  = 400 // how much of the text it is made from
+	maxNear  = 2000
+)
+
+var (
+	unprintable  = regexp.MustCompile(`[^\x20-\x7e]+`)
+	hideBearer   = regexp.MustCompile(`(?i)(bearer|basic) +[a-z0-9._~+/=-]+`)
+	hideNamed    = regexp.MustCompile(`(?i)((?:pass|pwd|secret|credential|token|key|auth|cookie|session|signature|card|cvv|cvc|pin|otp)[a-z0-9_-]*.{0,8}?(?:[:=>]|%3[ad])).*`)
+	hideEmail    = regexp.MustCompile(`(?i)[a-z0-9_.+-]+@[a-z0-9-]+\.[a-z0-9.-]+`)
+	hideCard     = regexp.MustCompile(`[0-9](?:[ .-]?[0-9]){12,}`) // an address has at most 12
+	hideNumber   = regexp.MustCompile(`[0-9](?:[ -]?[0-9]){5,}`)
+	hideLongWord = regexp.MustCompile(`(?i)[a-z0-9_+-]{12,}`)
+)
+
+// shown is text of an attack as it may leave the app: printable ASCII, short, and without what may be someone's. What is
+// hidden is hidden before the text is cut, so no half of it is left. The same as shown in src/guard/behavior.ts.
+func shown(folded string) string {
+	plain := unprintable.ReplaceAllString(folded, "?")
+	s := cut(plain, maxLook)
+	s = hideBearer.ReplaceAllString(s, "${1} [hidden]")
+	s = hideNamed.ReplaceAllString(s, "${1}[hidden]")
+	s = hideEmail.ReplaceAllString(s, "[hidden]")
+	s = hideCard.ReplaceAllString(s, "[hidden]")
+	s = hideNumber.ReplaceAllString(s, "[hidden]")
+	s = hideLongWord.ReplaceAllStringFunc(s, func(word string) string {
+		if len(word) >= 40 || strings.ContainsAny(word, "0123456789") {
+			return "[hidden]"
+		}
+		return word
+	})
+	// What was cut off above may have left half of something that would have been hidden: the end goes, back to what was.
+	if len(plain) > maxLook || len(folded) >= maxNear {
+		s = s[:min(len(s), max(strings.LastIndex(s, "[hidden]")+8, len(s)-100))]
+	}
+	if s = strings.Trim(s, " "); len(s) > maxPiece {
+		return s[:maxPiece] + "..."
+	}
+	return s
+}
+
+// firstFound is the first pattern that is in any of the folded texts, with what it matched and what follows in the same
+// field: the attack is often in what comes after, as in ;cat /etc/passwd.
+func firstFound(list []namedPattern, texts []string) found {
+	for _, p := range list {
+		for _, text := range texts {
+			at := p.re.FindStringIndex(text)
+			if at == nil {
+				continue
+			}
+			near := text[at[0]:min(len(text), at[0]+maxNear)]
+			if from := at[1] - at[0]; from < len(near) {
+				if end := strings.IndexAny(near[from:], `&"`); end >= 0 {
+					near = near[:from+end]
+				}
+			}
+			return found{p.name, shown(near)}
 		}
 	}
-	return ""
+	return found{}
 }
 
 func (l patterns) secret(path string) bool {
@@ -411,6 +479,7 @@ func (t *behaviorTracker) bump(s *behaviorState, signal, ip string) string {
 type verdict struct {
 	block      bool
 	detail     string
+	matched    string // the piece of the request that gives an attack away, as an event may hold it
 	quiet      bool
 	banStarted string
 }
@@ -420,13 +489,23 @@ func (t *behaviorTracker) onRequest(ip, method, path, query, body string) verdic
 		return verdict{block: true, detail: "banned", quiet: true}
 	}
 	// Without the lock, so that a long request keeps no other waiting.
-	signal, detail := t.look(method, path, query, body)
+	signal, detail, matched := t.look(method, path, query)
 	if signal == "" {
-		return verdict{}
+		return t.onBody(body) // last, and never a step towards a ban: see body.go
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return verdict{block: true, detail: detail, banStarted: t.bump(t.get(ip), signal, ip)}
+	return verdict{block: true, detail: detail, matched: matched, banStarted: t.bump(t.get(ip), signal, ip)}
+}
+
+// onBody looks for an attack in the text a request carries.
+func (t *behaviorTracker) onBody(text string) verdict {
+	if text != "" && t.watch["attack_patterns"] {
+		if p := t.lists.bodyAttack(text); p.kind != "" {
+			return verdict{block: true, detail: p.kind + "; in what was sent", matched: p.piece}
+		}
+	}
+	return verdict{}
 }
 
 func (t *behaviorTracker) isBanned(ip string) bool {
@@ -435,27 +514,23 @@ func (t *behaviorTracker) isBanned(ip string) bool {
 	return t.get(ip).banUntil.After(t.now()) && !t.exempt(ip)
 }
 
-// look says which signal a request gives, if any, and what to call it in the event.
-func (t *behaviorTracker) look(method, path, query, body string) (signal, detail string) {
+// look says which signal a request's address and method give, if any, and what to call it in the event.
+func (t *behaviorTracker) look(method, path, query string) (signal, detail, matched string) {
 	if len(path) > 2*maxPath {
 		path = path[:maxPath] + path[len(path)-maxPath:]
 	}
 	if t.watch["attack_patterns"] {
-		p := t.lists.attack(path, cut(query, maxQuery))
-		if p == "" && body != "" {
-			p = t.lists.attack("", cut(body, maxBody))
-		}
-		if p != "" {
-			return "attack_patterns", p
+		if p := t.lists.attackIn(path, cut(query, maxQuery)); p.kind != "" {
+			return "attack_patterns", p.kind, p.piece
 		}
 	}
 	if t.watch["secret_files"] && t.lists.secret(path) {
-		return "secret_files", "secret_files"
+		return "secret_files", "secret_files", ""
 	}
 	if t.watch["odd_methods"] && slices.Contains(OddMethods, strings.ToUpper(method)) {
-		return "odd_methods", "odd_methods"
+		return "odd_methods", "odd_methods", ""
 	}
-	return "", ""
+	return "", "", ""
 }
 
 func (t *behaviorTracker) onResponse(ip, path string, status int) string {

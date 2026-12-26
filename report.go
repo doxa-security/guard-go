@@ -21,7 +21,7 @@ const (
 
 // Reporter sends what the guard caught to Doxa Cloud, in small batches in the background. Report only adds to a
 // list, so a slow or dead Doxa never slows a request. What cannot be sent is dropped, with a warning at most once a
-// minute. Events carry no query string, body or cookies.
+// minute. Events carry no cookies, and of what a request carried only the piece that gives an attack away.
 type Reporter struct {
 	URL    string
 	Client *http.Client

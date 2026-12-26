@@ -1,8 +1,8 @@
 # Doxa Shield for Go
 
-A request guard inside your Go app, for anything that serves with `net/http`. It refuses attack tools, attack strings,
-requests for secret files and floods of sign-in attempts before your handlers see them. Standard library only, Go 1.22
-or later.
+A request guard inside your Go app, for anything that serves with `net/http`. It refuses attack tools, attacks in
+the address or in what a request carries, requests for secret files and floods of sign-in attempts before your handlers
+see them. Standard library only, Go 1.22 or later.
 
 ```go
 package main
@@ -53,7 +53,9 @@ Without a key nothing is sent to Doxa. `Offline: true` ignores the key.
 
 Reports go out in small batches in the background: a request never waits for Doxa. If Doxa doesn't take one, it is dropped
 and the log says why, at most once a minute and never with the key. A report holds the time, address, method, path, rule
-and, for a known attack tool, its name. It never holds a query string, body or cookie.
+and, for a known attack tool, its name. For an attack in the query string or in what was sent it also holds the piece of text
+that gives it away: at most 80 characters, with secrets, long numbers and email addresses hidden before it leaves your app.
+It never holds the rest of the request or a cookie. [The business check](#the-business-check) is apart from this.
 
 What a banned address is refused is counted, and sent as sums every 15 seconds: one event for each address and page, with
 how many. So an attack of thousands of requests is a few events, and the total is still right.
@@ -106,12 +108,14 @@ visitor can write anything before that. `TrustedProxyHops` is how many proxies i
 
 They apply until your own rules arrive, or when you give none in `Config` or `ConfigPath`:
 
-- At most 10 POST requests a minute from one address to the sign-in, sign-up, code and password-reset pages together. Past
-  that the answer is 429, with `Retry-After`.
+- At most 10 POST requests a minute from one address to the sign-in, sign-up, code and password-reset pages together,
+  wherever your app has them: `/login`, `/en/login` and `/api/admin-login` alike. Past that the answer is 429, with
+  `Retry-After`.
 - Known attack tools, and requests that name no client at all, are refused.
 - On admin pages, scripts are refused too.
 - Attack strings in the path or query, secret files such as `/.env`, and the methods TRACE, TRACK, DEBUG and CONNECT are
   refused. Two or three of them within ten minutes ban the address for 2 minutes, and twice as long each time after that.
+- Attacks in what a request carries are refused, and never lead to a ban. See [What a request carries](#what-a-request-carries).
 
 **No ban is longer than an hour**, whatever the rules say, because a phone network or an office can share one address. Private
 addresses are never banned unless a rule asks for it. New rules and floods of new addresses lift no ban.
@@ -125,6 +129,65 @@ are refused whoever asks.
 
 If a rule gets in the way of a path, `Allow: []string{"/api/hooks"}` leaves that path and what is under it unguarded. The
 whole site is guarded otherwise.
+
+## What a request carries
+
+Shield reads what each request carries, such as a form, JSON, a payment or a webhook, to look for attacks. It does so inside
+your app. Doxa gets only the kind of attack, the path, and the short piece of text that gives the attack away, with secrets
+hidden.
+
+An attack there refuses that request with 403 and never bans the address. A payment company's webhook repeats what its
+customers typed, so banning it over one of them would stop every payment.
+
+Your handlers still get every byte of a request that is let through, unchanged, from `r.Body`, so a signature over the raw
+bytes still matches.
+
+- Shield looks through the first 1 MB before your handler starts, and through the rest as your handler reads it, a stretch at
+  a time. It never holds a whole large request in memory.
+- When there is an attack in the rest, your handler never gets that stretch: reading fails with `io.ErrUnexpectedEOF`, as if
+  the visitor had left. The visitor gets the 403 page, unless your handler has begun to answer. So finish reading before you
+  act on a request.
+- Of an upload it looks at the fields and the names of the files, not at what is inside the files, unless a file's name or
+  type leaves doubt that it is one.
+- What was sent packed with gzip or deflate is unpacked for the check, to its end. Of anything packed another way, only
+  the text that can be read without unpacking it is looked at.
+- Shield reads before your handler starts. Audio, gRPC, lines of JSON and the like, sent without their length, may never
+  end: Shield reads those for at most a second, then your handler starts and gets the rest as it comes.
+- When reading fails, for example because the visitor left, your handler runs and meets the same error.
+- What is sent to a path in `Allow` is not read at all.
+
+### The size limit
+
+A request over **50 MB** is refused with 413, before any of it is read when it says how long it is. What was packed counts
+unpacked too. This never leads to a ban. **If your app takes larger uploads, raise the limit**: it is in the dashboard under
+Shield, from 1 MB to 10 GB. There you can also have larger requests only reported; what comes after the limit is then not
+looked at. With your own rules, it is `Size: &guard.SizeLimit{MaxMB: 200, Over: "block"}` (or `"report"`) in the `Config`.
+
+## The business check
+
+Some gaps look like no attack: a price that can be changed, a coupon that works twice, an order that belongs to somebody
+else. With a key, Doxa's AI looks for those once a day. It is **on by default** and never blocks anything.
+
+For it, Shield makes a summary of a request and its answer inside your app and sends that to Doxa:
+
+- **Sent:** the time, the method, the path, the status, the time taken, the names of fields, amounts, recent dates, and words
+  known to be harmless, such as `paid` or `admin`. Ids become a code, and so does who asked. Of everything else, also in a
+  field Shield has never heard of, only the length is sent.
+- **Never sent:** passwords, keys, tokens, cookies, card data, names, email and postal addresses, phone numbers, the visitor's
+  address, what people write, and files.
+- **Doxa deletes it every day** and keeps only the gaps it found. In your app it is never in a file or a log.
+
+It goes out in the background, after the answer, at most 300 requests a minute from one process. If Doxa can't be reached it
+is dropped, and Shield waits 10 minutes. Requests that Shield refused are left out, and so are pictures, scripts, other files
+and WebSockets. Answers are looked at when they are JSON of at most 64 KB; of a longer one only that it was long is sent. The
+visitor gets every answer as without it, streams too.
+
+**To switch it off**, use the Shield tab of your app in the dashboard, or `NoBusinessCheck` in code, which wins over the
+dashboard:
+
+```go
+shield.WithShield(shield.Options{NoBusinessCheck: true})
+```
 
 ## When something goes wrong
 
@@ -152,12 +215,12 @@ if err != nil {
 log.Fatal(http.ListenAndServe(":8080", g.Middleware(mux, true))) // true: behind one proxy
 ```
 
-`g.Metrics()`, `g.Banned()` and `g.Unban(address)` show what it does and lift a ban. A `Request` given to
-`g.CheckRequest` may have a `Body`, which is then looked through as well.
+`g.Metrics()`, `g.Banned()` and `g.Unban(address)` show what it does and lift a ban. Its middleware reads what
+a request carries as well. If you call `g.CheckRequest` yourself, give that text as the `Body` of the `Request`.
 
 ## What it does not do
 
-- It does not look into request bodies by itself, since reading them would break streaming and uploads.
+- It does not look inside uploaded files, nor past the size limit when larger requests are only reported.
 - It does not check that a crawler's address really belongs to it. Doxa's Node guard can.
 - It does not keep the signed rules on disk. After a restart while Doxa can't be reached, the app has the built-in rules and
   the basic list until Doxa answers, and with a key and no mode set it only watches until then.
