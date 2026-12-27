@@ -90,12 +90,14 @@ func (f *Following) text(text string) (d *Decision) {
 	if f.found.Load() {
 		return nil // one event for each request
 	}
+	ip, ok := parseIP(f.req.IP)
+	skip := f.guard.skipped(ip, ok, f.req.Path)
 	for _, r := range f.guard.cfg.Rules {
 		t := f.guard.trackers[r.ID]
 		if t == nil {
 			continue
 		}
-		if v := t.onBody(text); v.block {
+		if v := t.onBody(text, skip); v.block {
 			f.found.Store(true)
 			got := f.guard.caught(r, Decision{Block: true, Status: http.StatusForbidden, matched: v.matched}, v.detail, false, f.watch, f.req)
 			return &got

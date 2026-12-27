@@ -130,6 +130,16 @@ are refused whoever asks.
 If a rule gets in the way of a path, `Allow: []string{"/api/hooks"}` leaves that path and what is under it unguarded. The
 whole site is guarded otherwise.
 
+To skip only one check for calls you know, such as a partner's server that sends no User-Agent, choose **Let it through** on
+the dashboard's **Your rules** tab, or put it in your rules file. Everything else still applies to those calls:
+
+```json
+"exceptions": [{ "id": "our-partner", "skip": ["no_user_agent"], "paths": ["/api/partner"], "ips": ["203.0.113.7"] }]
+```
+
+`skip` takes the kinds of a `bot` rule, the signals of a `behavior` rule, and `rate_limit`. `no_user_agent`,
+`script_client` and `fake_browser` may be skipped for the whole app; the others need `paths` or `ips`.
+
 ## What a request carries
 
 Shield reads what each request carries, such as a form, JSON, a payment or a webhook, to look for attacks. It does so inside

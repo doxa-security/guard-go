@@ -65,6 +65,8 @@ type Config struct {
 	Record     string      `json:"record,omitempty"`
 	Sample     *float64    `json:"sample,omitempty"`
 	Signatures *Signatures `json:"signatures,omitempty"`
+	// Exceptions are the calls the owner lets through although a rule would refuse them.
+	Exceptions []Exception `json:"exceptions,omitempty"`
 	// Size is the largest request the app takes; nil means 50 MB, and larger ones are refused.
 	Size *SizeLimit `json:"size,omitempty"`
 	// Business turns on the business check (exchange.go). Only the app's signed rules from Doxa have a use for it.
@@ -72,6 +74,17 @@ type Config struct {
 
 	// What attacks look like, set only from a bundle Doxa signed; nil means the basic lists.
 	patterns *patterns
+}
+
+// Exception is for calls the owner lets through: a partner's server that sends no User-Agent, for example. It skips only
+// the checks it names. Everything else still applies to these calls, as do bans, blocked addresses and the size limit.
+type Exception struct {
+	ID string `json:"id"`
+	// Skip lists bot categories, signals of behavior rules, or rate_limit. Only no_user_agent, script_client and
+	// fake_browser can be skipped for the whole app; the others need Paths or IPs.
+	Skip  []string `json:"skip"`
+	Paths []string `json:"paths,omitempty"` // only under these paths; nil means every path
+	IPs   []string `json:"ips,omitempty"`   // only from these addresses or ranges; nil means every address
 }
 
 // SizeLimit is the largest request the app takes. All of a request up to here is looked through; a larger one is refused, or
@@ -305,6 +318,26 @@ func Validate(cfg Config) []string {
 			}
 		}
 	}
+	if len(cfg.Exceptions) > 100 {
+		problems = append(problems, "exceptions must be a list of at most 100.")
+	}
+	for _, e := range cfg.Exceptions {
+		if !idRe.MatchString(e.ID) {
+			problems = append(problems, "An exception needs an id of lower-case letters, digits, - or _.")
+		}
+		if len(e.Skip) == 0 || slices.ContainsFunc(e.Skip, func(c string) bool { return c != "rate_limit" && !botCategories[c] && !slices.Contains(Signals, c) }) {
+			problems = append(problems, fmt.Sprintf("Exception %s: skip must list bot categories, signals or rate_limit.", e.ID))
+		} else if e.Paths == nil && e.IPs == nil && slices.ContainsFunc(e.Skip, func(c string) bool { return c == "attack_tool" || !botCategories[c] }) {
+			problems = append(problems, fmt.Sprintf("Exception %s: only no_user_agent, script_client, fake_browser can be skipped for the whole app; give paths or ips.", e.ID))
+		}
+		// Given but empty is a mistake, never "every path" or "every address".
+		if e.Paths != nil && (len(e.Paths) == 0 || len(e.Paths) > 200) || slices.ContainsFunc(e.Paths, func(p string) bool { return !pathRe.MatchString(p) }) {
+			problems = append(problems, fmt.Sprintf("Exception %s: paths must start with / and use plain characters.", e.ID))
+		}
+		if e.IPs != nil && (len(e.IPs) == 0 || len(e.IPs) > 200) || slices.ContainsFunc(e.IPs, func(ip string) bool { _, err := parsePrefix(ip); return err != nil }) {
+			problems = append(problems, fmt.Sprintf("Exception %s: ips must be addresses or ranges.", e.ID))
+		}
+	}
 	if s := cfg.Size; s != nil && (s.MaxMB < 1 || s.MaxMB > 10_240 || s.Over != "block" && s.Over != "report") {
 		problems = append(problems, `size must have maxMb, a whole number from 1 to 10240, and over, "block" or "report".`)
 	}
@@ -406,17 +439,19 @@ type Guard struct {
 	cfg      Config
 	size     SizeLimit
 	prefixes map[string][]netip.Prefix
-	paths    map[string][]string  // each rule's path prefixes, as MatchPath reads them
-	until    map[string]time.Time // when a block_ip rule ends
-	onEvent  func(Event)
-	onRecord func(RequestRecord)
-	now      func() time.Time
-	rand     func() float64
-	stats    stats
-	mu       sync.Mutex
-	counters map[string]*list.Element // of *counter
-	recent   *list.List               // the counters, least recently used first
-	trackers map[string]*behaviorTracker
+	// The addresses of each of the config's exceptions, in the same order.
+	exceptFrom [][]netip.Prefix
+	paths      map[string][]string  // each rule's path prefixes, as MatchPath reads them
+	until      map[string]time.Time // when a block_ip rule ends
+	onEvent    func(Event)
+	onRecord   func(RequestRecord)
+	now        func() time.Time
+	rand       func() float64
+	stats      stats
+	mu         sync.Mutex
+	counters   map[string]*list.Element // of *counter
+	recent     *list.List               // the counters, least recently used first
+	trackers   map[string]*behaviorTracker
 
 	tallyMu    sync.Mutex
 	tally      map[string]*Event
@@ -452,6 +487,14 @@ func New(cfg Config, onEvent func(Event)) (*Guard, error) {
 			p, _ := parsePrefix(ip)
 			g.prefixes[r.ID] = append(g.prefixes[r.ID], p)
 		}
+	}
+	for _, e := range cfg.Exceptions {
+		var from []netip.Prefix
+		for _, ip := range e.IPs {
+			p, _ := parsePrefix(ip)
+			from = append(from, p)
+		}
+		g.exceptFrom = append(g.exceptFrom, from)
 	}
 	return g, nil
 }
@@ -495,10 +538,28 @@ func underPath(path, prefix string) bool {
 	return strings.HasPrefix(path, strings.TrimSuffix(prefix, "/")+"/")
 }
 
-func (g *Guard) decide(r Rule, ip netip.Addr, ipOK bool, req Request) (*Decision, string, bool) {
+// skipped lists the checks the owner's exceptions skip for this call.
+func (g *Guard) skipped(ip netip.Addr, ipOK bool, path string) (skip []string) {
+	for i, e := range g.cfg.Exceptions {
+		from := e.IPs == nil || ipOK && slices.ContainsFunc(g.exceptFrom[i], func(p netip.Prefix) bool { return p.Contains(ip) })
+		if from && (e.Paths == nil || PathAllowed(path, e.Paths)) {
+			skip = append(skip, e.Skip...)
+		}
+	}
+	return skip
+}
+
+func without(checks, skip []string) []string {
+	if len(skip) == 0 {
+		return checks
+	}
+	return slices.DeleteFunc(slices.Clone(checks), func(c string) bool { return slices.Contains(skip, c) })
+}
+
+func (g *Guard) decide(r Rule, skip []string, ip netip.Addr, ipOK bool, req Request) (*Decision, string, bool) {
 	switch r.Kind {
 	case "behavior":
-		v := g.trackers[r.ID].onRequest(req.IP, req.Method, req.Path, req.Query, req.Body)
+		v := g.trackers[r.ID].onRequest(req.IP, req.Method, req.Path, req.Query, req.Body, skip)
 		if !v.block {
 			return nil, "", false
 		}
@@ -521,12 +582,15 @@ func (g *Guard) decide(r Rule, ip netip.Addr, ipOK bool, req Request) (*Decision
 		if len(g.paths[r.ID]) > 0 && !g.onPath(r, req.Path) {
 			return nil, "", false
 		}
-		if c := BotCategory(req.UserAgent, req.AcceptLanguage, r.Block, g.cfg.Signatures); c != "" {
+		if c := BotCategory(req.UserAgent, req.AcceptLanguage, without(r.Block, skip), g.cfg.Signatures); c != "" {
 			if c != "attack_tool" && (req.Method == "GET" || req.Method == "HEAD") && trustedCrawler(req.UserAgent, g.cfg.Signatures) {
 				return nil, "", false
 			}
 			return &Decision{Block: true, Status: http.StatusForbidden}, c, false
 		}
+		return nil, "", false
+	}
+	if slices.Contains(skip, "rate_limit") {
 		return nil, "", false
 	}
 	if (r.Method != "" && r.Method != req.Method) || !(g.onPath(r, req.Path) || coversSignIn(r) && isSignInPath(req.Path)) {
@@ -588,8 +652,9 @@ func (g *Guard) CheckRequest(req Request) (decision Decision) {
 	g.stats.checked.Add(1)
 	req.Method = strings.ToUpper(req.Method)
 	ip, ipOK := parseIP(req.IP)
+	skip := g.skipped(ip, ipOK, req.Path)
 	for _, r := range g.cfg.Rules {
-		d, detail, quiet := g.decide(r, ip, ipOK, req)
+		d, detail, quiet := g.decide(r, skip, ip, ipOK, req)
 		if d == nil {
 			continue
 		}
@@ -753,8 +818,10 @@ func (g *Guard) Adopt(old *Guard) {
 func (g *Guard) Record(req Request, status int, took time.Duration, d Decision) {
 	defer g.failOpen(req, nil)
 	if !d.Block && d.Event == nil {
+		ip, ok := parseIP(req.IP)
+		skip := g.skipped(ip, ok, req.Path)
 		for id, t := range g.trackers {
-			if started := t.onResponse(req.IP, req.Path, status); started != "" {
+			if started := t.onResponse(req.IP, req.Path, status, skip); started != "" {
 				action := "would_block"
 				if g.cfg.Mode == "enforce" {
 					action = "blocked"

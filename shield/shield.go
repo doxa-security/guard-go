@@ -36,8 +36,8 @@ import (
 	guard "github.com/doxa-security/guard-go"
 )
 
-// Version is the version of this module, the same as its tag: v1.1.0.
-const Version = "1.1.0"
+// Version is the version of this module, the same as its tag: v1.2.0.
+const Version = "1.2.0"
 
 // defaultEventLog is where findings are written when no Report sink is given. Events carry no query
 // string, body or cookies, but for the piece that gives an attack away. `doxa shield report` reads this file. With an app key they also go to Doxa.

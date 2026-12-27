@@ -503,6 +503,7 @@ type exchange struct {
 	Who      string `json:"who"`
 	Method   string `json:"method"`
 	Path     string `json:"path"`
+	Site     string `json:"site,omitempty"`
 	Query    any    `json:"query,omitempty"`
 	Status   int    `json:"status,omitempty"`
 	Ms       *int64 `json:"ms,omitempty"`
@@ -513,6 +514,7 @@ type exchange struct {
 // exchangeSeen is one request as the middleware hands it over, whole and still inside the app.
 type exchangeSeen struct {
 	ip, method, path, query, userAgent string
+	host                               string // as the request names it, or as a proxy in front says it was
 	authorization, cookie              string
 	contentType, body                  string
 	status                             int           // 0 when it isn't known, and then neither is took
@@ -524,7 +526,10 @@ type exchangeSeen struct {
 // and change the headers. req is what the guard judged.
 func newExchangeSeen(r *http.Request, req Request) exchangeSeen {
 	s := exchangeSeen{ip: req.IP, method: req.Method, path: req.Path, query: req.Query, userAgent: req.UserAgent, authorization: r.Header.Get("Authorization"),
-		cookie: strings.Join(r.Header.Values("Cookie"), "; "), contentType: r.Header.Get("Content-Type"), body: req.Body}
+		host: r.Host, cookie: strings.Join(r.Header.Values("Cookie"), "; "), contentType: r.Header.Get("Content-Type"), body: req.Body}
+	if told := r.Header.Get("X-Forwarded-Host"); told != "" {
+		s.host = told
+	}
 	// A form that something before the guard has read: with its signs escaped again, or a & in a password would end it.
 	if len(r.PostForm) > 0 {
 		s.body, s.contentType = r.PostForm.Encode(), toldForm
@@ -541,6 +546,23 @@ func newExchangeSeen(r *http.Request, req Request) exchangeSeen {
 	}
 	return s
 }
+
+// siteOf is the site's own address, as the visitor's request names it. Only a public name: never an IP address, a port or a
+// name inside a network.
+func siteOf(host string) string {
+	name, _, _ := strings.Cut(toldStart(host, 300), ",")
+	name = strings.TrimSuffix(sitePort.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), ""), ".")
+	if len(name) > 253 || !siteName.MatchString(name) || siteInside.MatchString(name) {
+		return ""
+	}
+	return name
+}
+
+var (
+	sitePort   = regexp.MustCompile(`:[0-9]{1,5}$`)
+	siteName   = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])$`)
+	siteInside = regexp.MustCompile(`\.(local|localhost|internal|lan|home|corp|test|invalid|arpa)$`)
+)
 
 // exchangeTells says whether a request can say anything about how the app works.
 func exchangeTells(method, path string) bool {
@@ -559,7 +581,7 @@ func (key toldCoder) exchange(s exchangeSeen, at time.Time) exchange {
 		signedIn, kind = s.ip+" "+s.userAgent, "v"
 	}
 	e := exchange{
-		At: at.UTC().Format("2006-01-02T15:04:05.000Z"), Who: kind + key.code(signedIn), Method: toldStart(strings.ToUpper(s.method), 10), Path: key.safePath(s.path),
+		At: at.UTC().Format("2006-01-02T15:04:05.000Z"), Who: kind + key.code(signedIn), Method: toldStart(strings.ToUpper(s.method), 10), Path: key.safePath(s.path), Site: siteOf(s.host),
 		Query: key.safeBody(toldStart(s.query, 4_000), toldForm), Sent: key.safeBody(s.body, s.contentType), Answered: key.safeBody(s.answer.text(), ""),
 	}
 	if s.status != 0 {

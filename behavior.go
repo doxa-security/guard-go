@@ -111,12 +111,39 @@ func cut(s string, n int) string {
 	return s
 }
 
-// Only this much of a query is looked at, so that a huge request costs little. Of a path, this much from each end: Go's
-// server takes one of a megabyte, which no visitor sends. What a request carries has its own limits (body.go).
+// This much of a query is looked through at a time, with a little of it again next time: longer than any attack string.
+// What a request carries has its own limits (body.go).
 const (
-	maxPath  = 8_192
-	maxQuery = 8_192
+	stretch = 8_192
+	again   = 512
+	most    = 8     // of an address longer than any visitor's: this many from the start, and the last one
+	maxPath = 8_192 // from each end, when it is looked at in one go
 )
+
+// queryParts cuts a long text, so that nothing hides behind padding and none of it costs much. Where it is cut, a letter
+// stands for the rest: "&cat" of "&category=" is not the command.
+func queryParts(s string) []string {
+	if len(s) <= stretch {
+		return []string{s}
+	}
+	var out []string
+	for i := 0; ; i += stretch - again {
+		before, end, after := "", i+stretch, "z"
+		if i > 0 {
+			before = "z"
+		}
+		if end >= len(s) {
+			end, after = len(s), ""
+		}
+		out = append(out, before+s[i:end]+after)
+		if after == "" {
+			if len(out) > most+1 {
+				out = append(out[:most], out[len(out)-1])
+			}
+			return out
+		}
+	}
+}
 
 // A line break smuggled into an answer's headers. Looked for before decoding, which would turn it into real line breaks.
 var crlf = regexp.MustCompile(`(?i)%0d%0a|%0a%0d|%0d%0d`)
@@ -484,14 +511,14 @@ type verdict struct {
 	banStarted string
 }
 
-func (t *behaviorTracker) onRequest(ip, method, path, query, body string) verdict {
+func (t *behaviorTracker) onRequest(ip, method, path, query, body string, skip []string) verdict {
 	if t.isBanned(ip) {
 		return verdict{block: true, detail: "banned", quiet: true}
 	}
 	// Without the lock, so that a long request keeps no other waiting.
-	signal, detail, matched := t.look(method, path, query)
+	signal, detail, matched := t.look(method, path, query, skip)
 	if signal == "" {
-		return t.onBody(body) // last, and never a step towards a ban: see body.go
+		return t.onBody(body, skip) // last, and never a step towards a ban: see body.go
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -499,8 +526,8 @@ func (t *behaviorTracker) onRequest(ip, method, path, query, body string) verdic
 }
 
 // onBody looks for an attack in the text a request carries.
-func (t *behaviorTracker) onBody(text string) verdict {
-	if text != "" && t.watch["attack_patterns"] {
+func (t *behaviorTracker) onBody(text string, skip []string) verdict {
+	if text != "" && !slices.Contains(skip, "attack_patterns") && t.watch["attack_patterns"] {
 		if p := t.lists.bodyAttack(text); p.kind != "" {
 			return verdict{block: true, detail: p.kind + "; in what was sent", matched: p.piece}
 		}
@@ -515,47 +542,60 @@ func (t *behaviorTracker) isBanned(ip string) bool {
 }
 
 // look says which signal a request's address and method give, if any, and what to call it in the event.
-func (t *behaviorTracker) look(method, path, query string) (signal, detail, matched string) {
+func (t *behaviorTracker) look(method, path, query string, skip []string) (signal, detail, matched string) {
+	looks := func(signal string) bool { return t.watch[signal] && !slices.Contains(skip, signal) }
+	whole := path
 	if len(path) > 2*maxPath {
 		path = path[:maxPath] + path[len(path)-maxPath:]
 	}
-	if t.watch["attack_patterns"] {
-		if p := t.lists.attackIn(path, cut(query, maxQuery)); p.kind != "" {
-			return "attack_patterns", p.kind, p.piece
+	if looks("attack_patterns") {
+		for i, q := range queryParts(query) {
+			at := ""
+			if i == 0 {
+				at = path
+			}
+			if p := t.lists.attackIn(at, q); p.kind != "" {
+				return "attack_patterns", p.kind, p.piece
+			}
+		}
+		if len(whole) > 2*maxPath {
+			for _, part := range queryParts(whole) {
+				if p := t.lists.attackIn(part, ""); p.kind != "" {
+					return "attack_patterns", p.kind, p.piece
+				}
+			}
 		}
 	}
-	if t.watch["secret_files"] && t.lists.secret(path) {
+	if looks("secret_files") && t.lists.secret(path) {
 		return "secret_files", "secret_files", ""
 	}
-	if t.watch["odd_methods"] && slices.Contains(OddMethods, strings.ToUpper(method)) {
+	if looks("odd_methods") && slices.Contains(OddMethods, strings.ToUpper(method)) {
 		return "odd_methods", "odd_methods", ""
 	}
 	return "", "", ""
 }
 
-func (t *behaviorTracker) onResponse(ip, path string, status int) string {
-	if status == 0 {
+func (t *behaviorTracker) onResponse(ip, path string, status int, skip []string) string {
+	signal := ""
+	switch {
+	// 404, 410 (not found) and 405 (method not allowed) all mean that somebody is trying addresses out.
+	case status == 404 || status == 410 || status == 405:
+		signal = "not_found"
+	case status == 401 || status == 403:
+		signal = "auth_failures"
+	case status >= 500:
+		signal = "server_errors"
+	}
+	if signal == "" || slices.Contains(skip, signal) || signal == "not_found" && harmless404.MatchString(fold(path)) {
 		return ""
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.get(ip)
-	switch {
-	// 404, 410 (not found) and 405 (method not allowed) all mean that somebody is trying addresses out.
-	case status == 404 || status == 410 || status == 405:
-		if harmless404.MatchString(fold(path)) {
-			return ""
-		}
-		if len(s.missing) < 1000 {
-			s.missing[maphash.String(pageSeed, path)] = true
-		}
-		return t.bump(s, "not_found", ip)
-	case status == 401 || status == 403:
-		return t.bump(s, "auth_failures", ip)
-	case status >= 500:
-		return t.bump(s, "server_errors", ip)
+	if signal == "not_found" && len(s.missing) < 1000 {
+		s.missing[maphash.String(pageSeed, path)] = true
 	}
-	return ""
+	return t.bump(s, signal, ip)
 }
 
 func (t *behaviorTracker) unban(ipText string) bool {
