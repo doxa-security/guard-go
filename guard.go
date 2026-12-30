@@ -71,6 +71,9 @@ type Config struct {
 	Size *SizeLimit `json:"size,omitempty"`
 	// Business turns on the business check (exchange.go). Only the app's signed rules from Doxa have a use for it.
 	Business bool `json:"business,omitempty"`
+	// Access is the owner's block and allow rules (access.go), as JSON. One that this guard can't read is skipped, and the
+	// rest goes on: see Guard.SkippedRules.
+	Access json.RawMessage `json:"access,omitempty"`
 
 	// What attacks look like, set only from a bundle Doxa signed; nil means the basic lists.
 	patterns *patterns
@@ -100,8 +103,15 @@ var defaultSize = SizeLimit{MaxMB: 50, Over: "block"}
 // leads to a ban.
 var sizeRule = Rule{ID: "request-size", Reason: "Requests larger than this app takes"}
 
+// addressCheck is the Action of an event that is only for Doxa.
+const addressCheck = "address_check"
+
 // Event is what a rule caught. Action is "would_block" in shadow mode, "blocked" in enforce mode, and "error" with
 // RuleID "guard:error" when the guard itself failed and let the request through.
+//
+// Of the owner's allow rules it is "allowed" when one let the request through, and Detail says what it was then seen to do; and
+// "unsure" when one names this address, but the address may be made up, so the rule was left out. "address_check" is the
+// answer to an address check from the dashboard: it is for Doxa, and the package shield gives it to nobody else.
 type Event struct {
 	At     string `json:"at"`
 	RuleID string `json:"ruleId"`
@@ -116,8 +126,12 @@ type Event struct {
 	Matched string `json:"matched,omitempty"`
 	// Tool is the friendly name of a recognised attack tool, such as "sqlmap" or "OWASP ZAP".
 	Tool string `json:"tool,omitempty"`
-	// Count is how many requests this stands for, when it is a sum: what a banned address was refused. 0 means one.
+	// Count is how many requests this stands for, when it is a sum: what a banned or blocked address was refused, or what an
+	// allow rule let through. 0 means one.
 	Count int `json:"count,omitempty"`
+	// Fingerprint is the client's TLS fingerprint (JA3 or JA4), when there is one (FingerprintSource) and this was about that
+	// client, not a count of its address.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
 // RequestRecord is one request, kept when Record is "all". No query string, body, cookies or other headers.
@@ -141,6 +155,21 @@ type Request struct {
 	// Body is what the request carries, as text: looked through for attacks. An event holds only the piece that gives one away. An attack there refuses this
 	// request and never bans the address. The middleware fills it in, and the app still gets every byte.
 	Body string
+	// Fingerprint is the client's TLS fingerprint (JA3 or JA4): an attack then bans that client, not its whole address. Give
+	// one only when it is from an edge of your own, never straight from the visitor: see FingerprintSource. Anything that is
+	// not a JA3 or JA4 counts as none.
+	Fingerprint string
+
+	// The rest is for the owner's block and allow rules (access.go), and nothing is done with it unless one asks. The middleware
+	// fills it in. Without Peer no address is certain, and then no allow rule counts.
+
+	// Peer is who really connected, as in r.RemoteAddr: never an address from a header.
+	Peer string
+	// Proxies is how many proxies in front of the app are trusted.
+	Proxies int
+	Header  http.Header
+	// AppPath is the path the app is about to go by, as in r.URL.Path: an outer handler may have changed it.
+	AppPath string
 }
 
 // Decision says whether to block, and how.
@@ -149,7 +178,12 @@ type Decision struct {
 	Status     int
 	RetryAfter int
 	Event      *Event
-	matched    string
+	// Allowed is the id of the owner's allow rule that let it through, if one did. Then only its size can still refuse it, and
+	// nothing it does is counted.
+	Allowed string
+	matched string
+	// For the event, when this is about one client and not its whole address.
+	fingerprint string
 }
 
 var (
@@ -192,8 +226,8 @@ func trustedCrawler(userAgent string, sig *Signatures) bool {
 
 const maxCounters = 50_000
 
-// Refusals of a banned address are summed for this long, and over at most this many address-and-page pairs,
-// before they are sent.
+// Refusals of a banned or blocked address are summed for this long, and over at most this many sums, one for
+// each address, client and page, before they are sent.
 const (
 	tallyEvery = 15 * time.Second
 	maxTally   = 500
@@ -436,9 +470,10 @@ type counter struct {
 
 // Guard checks requests against the rules.
 type Guard struct {
-	cfg      Config
-	size     SizeLimit
-	prefixes map[string][]netip.Prefix
+	cfg     Config
+	size    SizeLimit
+	access  *accessRules           // nil without any
+	blocked map[string]blockedList // the addresses of each block_ip rule
 	// The addresses of each of the config's exceptions, in the same order.
 	exceptFrom [][]netip.Prefix
 	paths      map[string][]string  // each rule's path prefixes, as MatchPath reads them
@@ -454,9 +489,21 @@ type Guard struct {
 	trackers   map[string]*behaviorTracker
 
 	tallyMu    sync.Mutex
-	tally      map[string]*Event
-	tallyOrder []*Event
+	tally      sums // what was refused
+	passed     sums // what the owner's allow rules let through, apart, so that neither crowds out the other
 	tallyTimer *time.Timer
+}
+
+// sums are events that stand for many requests, in the order they began.
+type sums struct {
+	byKey map[string]*Event
+	order []*Event
+}
+
+// blockedList is the addresses of a block_ip rule, read once.
+type blockedList struct {
+	set  *addressSet
+	rest []netip.Prefix // what not every guard could read, such as an address with a zone, is compared as ever
 }
 
 // New builds a guard, refusing a config that could be misread.
@@ -464,7 +511,7 @@ func New(cfg Config, onEvent func(Event)) (*Guard, error) {
 	if problems := Validate(cfg); len(problems) > 0 {
 		return nil, fmt.Errorf("doxa guard config is not valid: %s", strings.Join(problems, " "))
 	}
-	g := &Guard{cfg: cfg, size: defaultSize, prefixes: map[string][]netip.Prefix{}, paths: map[string][]string{}, until: map[string]time.Time{}, tally: map[string]*Event{}, onEvent: onEvent, now: time.Now, rand: rand.Float64, counters: map[string]*list.Element{}, recent: list.New(), trackers: map[string]*behaviorTracker{}, stats: stats{byRule: map[string]*atomic.Int64{sizeRule.ID: new(atomic.Int64)}}}
+	g := &Guard{cfg: cfg, size: defaultSize, blocked: map[string]blockedList{}, paths: map[string][]string{}, until: map[string]time.Time{}, onEvent: onEvent, now: time.Now, rand: rand.Float64, counters: map[string]*list.Element{}, recent: list.New(), trackers: map[string]*behaviorTracker{}, stats: stats{byRule: map[string]*atomic.Int64{sizeRule.ID: new(atomic.Int64)}}}
 	if cfg.Size != nil {
 		g.size = *cfg.Size
 	}
@@ -483,9 +530,23 @@ func New(cfg Config, onEvent func(Event)) (*Guard, error) {
 		if r.Until != "" {
 			g.until[r.ID], _ = parseEnd(r.Until)
 		}
-		for _, ip := range r.IPs {
-			p, _ := parsePrefix(ip)
-			g.prefixes[r.ID] = append(g.prefixes[r.ID], p)
+		if r.Kind == "block_ip" {
+			listed := blockedList{set: newAddressSet(r.IPs)}
+			for _, ip := range r.IPs {
+				if _, ok := readRange(ip); !ok {
+					p, _ := parsePrefix(ip)
+					listed.rest = append(listed.rest, p)
+				}
+			}
+			g.blocked[r.ID] = listed
+		}
+	}
+	if len(cfg.Access) > 0 {
+		g.access = newAccessRules(cfg.Access)
+		for _, r := range g.access.blocks {
+			if g.stats.byRule[r.id] == nil {
+				g.stats.byRule[r.id] = new(atomic.Int64)
+			}
 		}
 	}
 	for _, e := range cfg.Exceptions {
@@ -559,7 +620,7 @@ func without(checks, skip []string) []string {
 func (g *Guard) decide(r Rule, skip []string, ip netip.Addr, ipOK bool, req Request) (*Decision, string, bool) {
 	switch r.Kind {
 	case "behavior":
-		v := g.trackers[r.ID].onRequest(req.IP, req.Method, req.Path, req.Query, req.Body, skip)
+		v := g.trackers[r.ID].onRequest(req.IP, req.Fingerprint, req.Method, req.Path, req.Query, req.Body, skip)
 		if !v.block {
 			return nil, "", false
 		}
@@ -567,17 +628,20 @@ func (g *Guard) decide(r Rule, skip []string, ip netip.Addr, ipOK bool, req Requ
 		if v.banStarted != "" {
 			detail += "; " + v.banStarted
 		}
-		return &Decision{Block: true, Status: http.StatusForbidden, matched: v.matched}, detail, v.quiet
+		d := &Decision{Block: true, Status: http.StatusForbidden, matched: v.matched}
+		if !v.wide {
+			d.fingerprint = req.Fingerprint
+		}
+		return d, detail, v.quiet
 	case "block_ip":
-		if end, ok := g.until[r.ID]; !ipOK || (ok && !end.After(g.now())) {
+		if end, ok := g.until[r.ID]; ok && !end.After(g.now()) {
 			return nil, "", false
 		}
-		for _, p := range g.prefixes[r.ID] {
-			if p.Contains(ip) {
-				return &Decision{Block: true, Status: http.StatusForbidden}, "", false
-			}
+		listed := g.blocked[r.ID]
+		if !listed.set.has(readAddress(req.IP)) && !(ipOK && slices.ContainsFunc(listed.rest, func(p netip.Prefix) bool { return p.Contains(ip) })) {
+			return nil, "", false
 		}
-		return nil, "", false
+		return &Decision{Block: true, Status: http.StatusForbidden}, "", true
 	case "bot":
 		if len(g.paths[r.ID]) > 0 && !g.onPath(r, req.Path) {
 			return nil, "", false
@@ -586,7 +650,7 @@ func (g *Guard) decide(r Rule, skip []string, ip netip.Addr, ipOK bool, req Requ
 			if c != "attack_tool" && (req.Method == "GET" || req.Method == "HEAD") && trustedCrawler(req.UserAgent, g.cfg.Signatures) {
 				return nil, "", false
 			}
-			return &Decision{Block: true, Status: http.StatusForbidden}, c, false
+			return &Decision{Block: true, Status: http.StatusForbidden, fingerprint: req.Fingerprint}, c, false
 		}
 		return nil, "", false
 	}
@@ -641,16 +705,31 @@ func (g *Guard) failOpen(req Request, d *Decision) {
 	if d != nil {
 		*d = Decision{}
 	}
+	g.fault(req, p, false)
+}
+
+// fault makes a defect in the guard seen: in an event of its own, or in a sum of them.
+func (g *Guard) fault(req Request, p any, sum bool) {
 	g.stats.errors.Add(1)
 	// Not g.now, which may be what failed.
-	g.emit(Event{At: time.Now().UTC().Format(time.RFC3339Nano), RuleID: "guard:error", Action: "error", IP: req.IP, Method: cut(strings.ToUpper(req.Method), 10), Path: cut(req.Path, 200), Reason: cut(fmt.Sprintf("guard check failed open: %v", p), 200)})
+	e := Event{At: time.Now().UTC().Format(time.RFC3339Nano), RuleID: "guard:error", Action: "error", IP: req.IP, Method: cut(strings.ToUpper(req.Method), 10), Path: cut(req.Path, 200), Reason: cut(fmt.Sprintf("guard check failed open: %v", p), 200)}
+	if sum {
+		g.addToTally(e, &g.tally)
+	} else {
+		g.emit(e)
+	}
 }
 
 // CheckRequest decides on one request, including its browser details for bot rules.
 func (g *Guard) CheckRequest(req Request) (decision Decision) {
 	defer g.failOpen(req, &decision)
 	g.stats.checked.Add(1)
-	req.Method = strings.ToUpper(req.Method)
+	req.Method, req.Fingerprint = strings.ToUpper(req.Method), cleanFingerprint(req.Fingerprint)
+	if g.access != nil && !g.access.idle {
+		if d := g.byOwner(&req); d != nil {
+			return *d
+		}
+	}
 	ip, ipOK := parseIP(req.IP)
 	skip := g.skipped(ip, ipOK, req.Path)
 	for _, r := range g.cfg.Rules {
@@ -672,16 +751,9 @@ func (g *Guard) caught(r Rule, d Decision, detail string, quiet, watch bool, req
 		action = "would_block"
 		g.stats.watched.Add(1)
 	}
-	e := Event{At: g.now().UTC().Format(time.RFC3339Nano), RuleID: r.ID, Action: action, IP: req.IP, Method: req.Method, Path: cut(req.Path, 200), Reason: r.Reason, Detail: detail, Matched: d.matched}
-	if detail == "attack_tool" {
-		var list []string
-		if g.cfg.Signatures != nil {
-			list = g.cfg.Signatures.AttackTools
-		}
-		e.Tool = AttackTool(req.UserAgent, list)
-	}
+	e := Event{At: g.now().UTC().Format(time.RFC3339Nano), RuleID: r.ID, Action: action, IP: req.IP, Method: req.Method, Path: cut(req.Path, 200), Reason: r.Reason, Detail: detail, Matched: d.matched, Fingerprint: d.fingerprint, Tool: g.toolIn(detail, req.UserAgent)}
 	if quiet {
-		g.addToTally(e)
+		g.addToTally(e, &g.tally)
 	} else {
 		g.emit(e)
 	}
@@ -692,6 +764,18 @@ func (g *Guard) caught(r Rule, d Decision, detail string, quiet, watch bool, req
 	return d
 }
 
+// toolIn is the name of the attack tool, when that is what was caught.
+func (g *Guard) toolIn(detail, userAgent string) string {
+	if detail != "attack_tool" {
+		return ""
+	}
+	var list []string
+	if g.cfg.Signatures != nil {
+		list = g.cfg.Signatures.AttackTools
+	}
+	return AttackTool(userAgent, list)
+}
+
 func (g *Guard) emit(e Event) {
 	if g.onEvent == nil {
 		return
@@ -700,25 +784,38 @@ func (g *Guard) emit(e Event) {
 	g.onEvent(e)
 }
 
-// addToTally sums what a banned address is refused. One event each would flood the reporter in the middle of an
-// attack, and none at all would hide most of what Shield did.
-func (g *Guard) addToTally(e Event) {
+// addToTally sums what a banned address, or one client there, is refused. One event each would flood the reporter in the
+// middle of an attack, and none at all would hide most of what Shield did. What the owner's own rules did is summed as well.
+func (g *Guard) addToTally(e Event, to *sums) {
 	g.tallyMu.Lock()
 	defer g.tallyMu.Unlock()
-	key := e.RuleID + "|" + e.IP + "|" + e.Path
-	have := g.tally[key]
-	if have == nil && len(g.tallyOrder) >= maxTally {
+	who := e.Action + "|" + e.RuleID + "|" + e.IP + "|" + e.Fingerprint + "|"
+	// Of what an address on a list does, only the first page is kept: such a rule has no end, and one visitor who asks for
+	// endless pages must not use up the space there is for reports.
+	listed := to == &g.passed || e.Detail == "" || e.Detail == unsureAddress
+	if listed {
+		who += e.Detail + "|"
+	}
+	key := who
+	if !listed {
+		key += e.Path
+	}
+	have := to.byKey[key]
+	if have == nil && !listed && len(to.order) >= maxTally {
 		// Past the limit the page is left out, so a scan of endless pages still counts in full.
 		e.Path = ""
-		key = e.RuleID + "|" + e.IP + "|"
-		have = g.tally[key]
+		key = who
+		have = to.byKey[key]
 	}
 	if have != nil {
 		have.Count++
-	} else if len(g.tallyOrder) < maxTally*2 {
+	} else if len(to.order) < maxTally*2 {
+		if to.byKey == nil {
+			to.byKey = map[string]*Event{}
+		}
 		e.Count = 1
-		g.tally[key] = &e
-		g.tallyOrder = append(g.tallyOrder, &e)
+		to.byKey[key] = &e
+		to.order = append(to.order, &e)
 	}
 	if g.tallyTimer == nil {
 		g.tallyTimer = time.AfterFunc(tallyEvery, g.Flush)
@@ -732,8 +829,8 @@ func (g *Guard) Flush() {
 		g.tallyTimer.Stop()
 		g.tallyTimer = nil
 	}
-	out := g.tallyOrder
-	g.tally, g.tallyOrder = map[string]*Event{}, nil
+	out := append(g.tally.order, g.passed.order...)
+	g.tally, g.passed = sums{}, sums{}
 	g.tallyMu.Unlock()
 	for _, e := range out {
 		g.emit(*e)
@@ -742,6 +839,7 @@ func (g *Guard) Flush() {
 
 type stats struct {
 	checked, errors atomic.Int64
+	allowed         atomic.Int64             // let through by the owner's allow rules
 	watched         atomic.Int64             // caught, but only reported
 	byRule          map[string]*atomic.Int64 // one for each rule, made at the start
 }
@@ -752,7 +850,8 @@ type Metrics struct {
 	Matched    int64            `json:"matched"` // caught by a rule: Blocked and WouldBlock together
 	Blocked    int64            `json:"blocked"`
 	WouldBlock int64            `json:"wouldBlock"`
-	Errors     int64            `json:"errors"` // faults in the guard, after which the request went through
+	Errors     int64            `json:"errors"`  // faults in the guard, after which the request went through
+	Allowed    int64            `json:"allowed"` // let through by the owner's allow rules
 	ByRule     map[string]int64 `json:"byRule"`
 	BansActive int              `json:"bansActive"`
 	RateKeys   int              `json:"rateKeys"` // how many counts the rate limits keep
@@ -760,7 +859,7 @@ type Metrics struct {
 
 // Metrics gives the counts so far.
 func (g *Guard) Metrics() Metrics {
-	m := Metrics{Checked: g.stats.checked.Load(), Errors: g.stats.errors.Load(), ByRule: map[string]int64{}, BansActive: len(g.Banned())}
+	m := Metrics{Checked: g.stats.checked.Load(), Errors: g.stats.errors.Load(), Allowed: g.stats.allowed.Load(), ByRule: map[string]int64{}, BansActive: len(g.Banned())}
 	for id, count := range g.stats.byRule {
 		if n := count.Load(); n > 0 {
 			m.ByRule[id] = n
@@ -775,15 +874,17 @@ func (g *Guard) Metrics() Metrics {
 	return m
 }
 
-// Ban is an address a behaviour rule refuses for now.
+// Ban is an address, or one client there, that a behaviour rule refuses for now.
 type Ban struct {
 	RuleID  string    `json:"ruleId"`
 	Address string    `json:"address"` // an IPv6 address stands for its /64
 	Until   time.Time `json:"until"`
 	Strikes int       `json:"strikes"` // how many times it was banned
+	// Fingerprint is the one client the ban is for; empty when it is for the whole address.
+	Fingerprint string `json:"fingerprint,omitempty"`
 }
 
-// Banned lists the addresses banned by behaviour rules right now.
+// Banned lists the addresses, and single clients there, banned by behaviour rules right now.
 func (g *Guard) Banned() []Ban {
 	out := []Ban{}
 	for _, r := range g.cfg.Rules {
@@ -794,7 +895,7 @@ func (g *Guard) Banned() []Ban {
 	return out
 }
 
-// Unban lifts a behaviour ban early.
+// Unban lifts every behaviour ban at an address early: its own, and those of single clients there.
 func (g *Guard) Unban(ip string) bool {
 	any := false
 	for _, t := range g.trackers {
@@ -814,10 +915,10 @@ func (g *Guard) Adopt(old *Guard) {
 }
 
 // Record keeps one finished request when the config's record is "all" (sampled; flagged ones always).
-// It also feeds behaviour rules the app's own error codes.
+// It also feeds behaviour rules the app's own error codes, except of what the owner trusts.
 func (g *Guard) Record(req Request, status int, took time.Duration, d Decision) {
 	defer g.failOpen(req, nil)
-	if !d.Block && d.Event == nil {
+	if !d.Block && d.Event == nil && d.Allowed == "" {
 		ip, ok := parseIP(req.IP)
 		skip := g.skipped(ip, ok, req.Path)
 		for id, t := range g.trackers {

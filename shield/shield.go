@@ -36,15 +36,15 @@ import (
 	guard "github.com/doxa-security/guard-go"
 )
 
-// Version is the version of this module, the same as its tag: v1.2.0.
-const Version = "1.2.0"
+// Version is the version of this module.
+const Version = guard.Version
 
 // defaultEventLog is where findings are written when no Report sink is given. Events carry no query
 // string, body or cookies, but for the piece that gives an attack away. `doxa shield report` reads this file. With an app key they also go to Doxa.
 const defaultEventLog = ".doxa/shield-events.jsonl"
 
-// refreshEvery is how often the rules are asked for again, plus up to a tenth at random.
-var refreshEvery = 5 * time.Minute
+// refreshEvery is how often the rules are asked for again, plus up to 10 seconds at random: new ones arrive within a minute.
+var refreshEvery = 50 * time.Second
 
 // Options configures WithShield. Every field is optional; the zero value guards the whole site with
 // Doxa's default rules, blocking.
@@ -93,6 +93,11 @@ type Options struct {
 	// can fake their address. Ignored when TrustProxy is false.
 	TrustedProxyHops int
 
+	// Fingerprint is for a TLS edge of your own that passes on a JA3 or JA4 fingerprint in a header: an attack then bans
+	// that client at its address, not everybody who shares the address. It names the header, and the proxies to believe
+	// about it. Left empty, no such header is read. A mistake in it is logged, and never stops the app.
+	Fingerprint guard.FingerprintSource
+
 	// Config is the rules to enforce. nil loads ConfigPath, or, if that is empty too, Doxa's built-in
 	// default rules (StarterConfig). Mode, when set, overrides Config.Mode.
 	Config *guard.Config
@@ -130,9 +135,9 @@ func (s *shield) wrap(next http.Handler) http.Handler {
 	if s.checker == nil {
 		return next // it could not be set up, which the log says
 	}
-	guarded := guard.MiddlewareFrom(gate{s.checker, s.enforce}, next, s.clientIP, func(p any) {
+	guarded := guard.MiddlewareWith(gate{s.checker, s.enforce}, next, guard.MiddlewareOptions{Proxies: s.proxies, Address: s.clientIPFn, Fingerprint: s.fingerprint, Fault: func(p any) {
 		s.warnOnce.Do(func() { s.logf("doxa shield: the guard failed (%v); requests it fails on go through", p) })
-	})
+	}})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if path, _ := guard.RequestTarget(r); guard.PathAllowed(path, s.allow) {
 			next.ServeHTTP(w, r)
@@ -176,13 +181,14 @@ func (g gate) Watching() *guard.ExchangeSender {
 }
 
 type shield struct {
-	checker    guard.Checker
-	enforce    bool
-	allow      []string // path prefixes left alone
-	proxies    int      // how many add to X-Forwarded-For; 0 ignores the header
-	clientIPFn func(*http.Request) string
-	logf       func(string, ...any)
-	warnOnce   sync.Once
+	checker     guard.Checker
+	enforce     bool
+	allow       []string // path prefixes left alone
+	proxies     int      // how many add to X-Forwarded-For; 0 ignores the header
+	clientIPFn  func(*http.Request) string
+	fingerprint guard.FingerprintSource
+	logf        func(string, ...any)
+	warnOnce    sync.Once
 }
 
 func build(opts Options) *shield {
@@ -200,9 +206,13 @@ func build(opts Options) *shield {
 	}
 
 	// With no Mode the config's (or the given guard's) own mode decides; an explicit shadow gates everything.
-	s := &shield{enforce: mode != "shadow", clientIPFn: opts.ClientIP, logf: logf}
+	s := &shield{enforce: mode != "shadow", clientIPFn: opts.ClientIP, fingerprint: opts.Fingerprint, logf: logf}
 	if opts.TrustProxy == nil || *opts.TrustProxy {
 		s.proxies = max(opts.TrustedProxyHops, 1)
+	}
+
+	for _, problem := range opts.Fingerprint.Validate() {
+		logf("doxa shield: %s", problem)
 	}
 
 	for _, p := range opts.Allow {
@@ -250,6 +260,7 @@ func build(opts Options) *shield {
 	if sink == nil {
 		sink = defaultSink(logf)
 	}
+	sink = withoutAddressChecks(sink)
 	if key != "" {
 		managed := chosen == "" || opts.CloudManaged
 		s.enforce = s.enforce || managed // the rules in force say whether to block
@@ -263,9 +274,26 @@ func build(opts Options) *shield {
 	if opts.Record != nil {
 		g.SetRecordSink(opts.Record)
 	}
+	s.sayAll(g.SkippedRules())
 	s.checker = g
 	onClose(func(context.Context) { g.Flush() })
 	return s
+}
+
+// sayAll logs which of the owner's rules this guard can't follow.
+func (s *shield) sayAll(problems []string) {
+	for _, problem := range problems {
+		s.logf("doxa shield: %s", problem)
+	}
+}
+
+// withoutAddressChecks keeps the answer to an address check from the app: that is between the guard and Doxa.
+func withoutAddressChecks(sink func(guard.Event)) func(guard.Event) {
+	return func(e guard.Event) {
+		if e.Action != "address_check" {
+			sink(e)
+		}
+	}
 }
 
 // connect builds the guard an app with an app key gets: rules from Doxa, and findings reported to it.
@@ -288,6 +316,8 @@ func (s *shield) connect(cfg guard.Config, managed bool, key string, sink func(g
 	if live.Keys == nil {
 		live.Keys = guard.DoxaShieldKeys
 	}
+	s.sayAll(live.SkippedRules())
+	live.Trust = &s.proxies
 	live.AllowRemoteEnforce = managed
 	live.MaxAgeMs = (7 * 24 * time.Hour).Milliseconds()
 	live.OnError = func(msg string) { warn("doxa shield: " + msg) }
@@ -349,11 +379,4 @@ func defaultSink(logf func(string, ...any)) func(guard.Event) {
 		logf("doxa shield: %v; findings will not be written to %s", err, defaultEventLog)
 	}
 	return guard.FileSink(defaultEventLog)
-}
-
-func (s *shield) clientIP(r *http.Request) string {
-	if s.clientIPFn != nil {
-		return s.clientIPFn(r)
-	}
-	return guard.VisitorAddress(r, s.proxies)
 }

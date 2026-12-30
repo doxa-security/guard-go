@@ -14,6 +14,9 @@ import (
 	"time"
 )
 
+// Version is the version of this module, the same as its tag: v1.3.0.
+const Version = "1.3.0"
+
 // SignedBundle is a rules update: a JSON payload and Doxa's Ed25519 signature over it.
 // Only data is fetched, never code.
 type SignedBundle struct {
@@ -79,6 +82,9 @@ type LiveGuard struct {
 	AllowRemoteEnforce bool   // the bundle decides the mode, both ways: enforce and shadow
 	MaxAgeMs           int64  // refuse a bundle older than this (0 = no limit)
 	OnError            func(string)
+	// Trust is how many proxies in front of the app are trusted, for the dashboard: allow rules need the setting that was
+	// checked. nil doesn't say.
+	Trust *int
 	// Exchanges, when set, hands the business check what it looks at, while the rules in force have that on. Set it before
 	// the guard is used.
 	Exchanges *ExchangeSender
@@ -125,6 +131,16 @@ func NewLive(initial Config, onEvent func(Event), onRecord func(RequestRecord)) 
 	return &LiveGuard{inner: g, initial: initial, onEvent: onEvent, onRecord: onRecord}, nil
 }
 
+// about is what a guard says of itself when it asks for its rules: its version, that it follows block and allow rules (level
+// 1), how many proxies it trusts, and how many of the owner's rules it could not follow.
+func about(trust *int, skipped int) string {
+	proxies := ""
+	if trust != nil {
+		proxies = fmt.Sprintf("; trust=%d", *trust)
+	}
+	return fmt.Sprintf("go/%s; access=1%s; skipped=%d", Version, proxies, skipped)
+}
+
 // Version is the version of the bundle in force; 0 means the local config.
 func (l *LiveGuard) Version() int {
 	l.mu.RLock()
@@ -169,6 +185,7 @@ func (l *LiveGuard) Refresh() (taken bool) {
 	if l.Key != "" {
 		req.Header.Set("Authorization", "Bearer "+l.Key)
 	}
+	req.Header.Set("X-Doxa-Guard", about(l.Trust, len(l.inner.SkippedRules())))
 	// Only Refresh changes these, and only one runs at a time.
 	state := CloudState{Version: l.version, IssuedMs: l.issuedMs, App: l.app}
 	if state.Version > 0 {
@@ -207,6 +224,9 @@ func (l *LiveGuard) Refresh() (taken bool) {
 	}
 	g.SetRecordSink(l.onRecord)
 	g.Adopt(l.inner)
+	for _, problem := range g.SkippedRules() {
+		l.say(problem)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	old := l.inner
@@ -233,6 +253,9 @@ func (l *LiveGuard) Mode() string { return l.current().Mode() }
 
 // Business says whether the rules in force have the business check on.
 func (l *LiveGuard) Business() bool { return l.current().Business() }
+
+// SkippedRules says which of the owner's block and allow rules in force this guard could not follow, and why.
+func (l *LiveGuard) SkippedRules() []string { return l.current().SkippedRules() }
 
 // Watching is for the middleware: see Watcher.
 func (l *LiveGuard) Watching() *ExchangeSender { return l.Exchanges }
@@ -268,7 +291,10 @@ func (l *LiveGuard) Start(interval time.Duration) {
 	}()
 }
 
-func spread(interval time.Duration) time.Duration { return interval + rand.N(interval/10+1) }
+// spread adds a fifth at random, 10 seconds at most, so that many guards do not all ask at once.
+func spread(interval time.Duration) time.Duration {
+	return interval + rand.N(min(interval/5, 10*time.Second)+1)
+}
 
 // Stop ends what Start began. The rules in force stay in force.
 func (l *LiveGuard) Stop() {
@@ -289,10 +315,10 @@ func (l *LiveGuard) current() *Guard {
 // Metrics gives the counts since the rules in force were taken.
 func (l *LiveGuard) Metrics() Metrics { return l.current().Metrics() }
 
-// Banned lists the addresses banned by behaviour rules right now.
+// Banned lists the addresses, and single clients there, banned by behaviour rules right now.
 func (l *LiveGuard) Banned() []Ban { return l.current().Banned() }
 
-// Unban lifts a behaviour ban early.
+// Unban lifts every behaviour ban at an address early: its own, and those of single clients there.
 func (l *LiveGuard) Unban(ip string) bool { return l.current().Unban(ip) }
 
 // Flush sends the sums that are still waiting. Call it when the app stops.

@@ -44,7 +44,7 @@ A Go module is its source, so the code is readable. It is proprietary all the sa
 
 Set `DOXA_KEY` to the app key from your dashboard. Shield then:
 
-- loads your app's signed rules when it starts and about every 5 minutes, in the background;
+- loads your app's signed rules when it starts and about every minute, in the background;
 - gets Doxa's full list of attack patterns with them, so a new attack is covered without a deploy;
 - reports what it refused to your dashboard.
 
@@ -53,12 +53,13 @@ Without a key nothing is sent to Doxa. `Offline: true` ignores the key.
 
 Reports go out in small batches in the background: a request never waits for Doxa. If Doxa doesn't take one, it is dropped
 and the log says why, at most once a minute and never with the key. A report holds the time, address, method, path, rule
-and, for a known attack tool, its name. For an attack in the query string or in what was sent it also holds the piece of text
-that gives it away: at most 80 characters, with secrets, long numbers and email addresses hidden before it leaves your app.
+and, for a known attack tool, its name. It holds the client's TLS fingerprint too if you
+[set that up](#people-who-share-an-address). For an attack in the query string or in what was sent it also holds the piece
+of text that gives it away: at most 80 characters, with secrets, long numbers and email addresses hidden before it leaves your app.
 It never holds the rest of the request or a cookie. [The business check](#the-business-check) is apart from this.
 
-What a banned address is refused is counted, and sent as sums every 15 seconds: one event for each address and page, with
-how many. So an attack of thousands of requests is a few events, and the total is still right.
+What a banned address is refused is counted, and sent as sums every 15 seconds: one event for each address (or client there)
+and page, with how many. So an attack of thousands of requests is a few events, and the total is still right.
 
 Go gives a library no way to act when the app stops, so call `shield.Close` then, or the last few seconds are not reported:
 
@@ -104,6 +105,28 @@ visitor can write anything before that. `TrustedProxyHops` is how many proxies i
 
 `ClientIP` replaces all this with your own function.
 
+### People who share an address
+
+Many people can share one address, on a mobile network or in an office. If a TLS edge of your own passes on a JA3 or JA4
+fingerprint in a header, an attack bans that client, not everybody at its address:
+
+```go
+shield.WithShield(shield.Options{
+	Fingerprint: guard.FingerprintSource{Header: "x-ja4", From: []string{"10.0.0.0/8"}}, // guard is github.com/doxa-security/guard-go
+})
+```
+
+`Header` is the header your edge writes, and `From` the addresses or ranges of the proxies that connect to your app.
+
+- Your edge must overwrite the header if a visitor sends it, or visitors can choose their own fingerprint.
+- The header is believed only on connections from the proxies in `From`, and `X-Forwarded-For` does not count for that. Shield
+  goes by `r.RemoteAddr`, so put it outside any handler that changes it.
+- Use JA4 if you can: browsers shuffle what JA3 is made of, so one browser has many.
+- Guessing pages and passwords still counts for the whole address, and so do rate limits.
+
+It is off by default. Without a fingerprint, or with one that is not a JA3 or JA4, the ban is for the address. A mistake
+in the setting is logged, and without a header and at least one valid address no fingerprint is read.
+
 ## The built-in rules
 
 They apply until your own rules arrive, or when you give none in `Config` or `ConfigPath`:
@@ -115,6 +138,7 @@ They apply until your own rules arrive, or when you give none in `Config` or `Co
 - On admin pages, scripts are refused too.
 - Attack strings in the path or query, secret files such as `/.env`, and the methods TRACE, TRACK, DEBUG and CONNECT are
   refused. Two or three of them within ten minutes ban the address for 2 minutes, and twice as long each time after that.
+  With [a fingerprint](#people-who-share-an-address) they ban only that client there.
 - Attacks in what a request carries are refused, and never lead to a ban. See [What a request carries](#what-a-request-carries).
 
 **No ban is longer than an hour**, whatever the rules say, because a phone network or an office can share one address. Private
@@ -139,6 +163,46 @@ the dashboard's **Your rules** tab, or put it in your rules file. Everything els
 
 `skip` takes the kinds of a `bot` rule, the signals of a `behavior` rule, and `rate_limit`. `no_user_agent`,
 `script_client` and `fake_browser` may be skipped for the whole app; the others need `paths` or `ips`.
+
+## Block and allow rules
+
+Your own rules on who may come in. Shield asks them before its own. Add them on the dashboard's **Your rules** tab, under
+**Block and allow**, from version 1.3.0 of this package:
+
+- A **block rule** refuses addresses, pages, methods, or a mix of them. It can leave some addresses alone ("except") and end
+  on a day. `/admin` covers everything under it, and the other ways to write it, such as `/ADMIN` and `/admin.php`. A name
+  that goes on, such as `/admin-help` or `/admin.php.bak`, is another page. To close a page, name the page and not only
+  a method: a form can ask for another method, and only its first 256 KB are looked at for that. A block is an extra lock:
+  keep the sign-in.
+- An **allow rule** trusts an address, on every page or on some. Shield's checks, limits and bans don't stop it, but the size
+  limit still does. What it lets through is still counted, and attacks among it are shown first.
+- When both match, the block wins.
+
+An older version follows only a block of an address on every page, and the tab says so.
+
+**Allow rules and "except" count only when Shield is certain of the address**, because anybody can write one in a header. Run
+the address check on that tab first. Until it passes, Shield checks those calls like all others. In Go:
+
+- Put the guard outside any handler that changes `r.RemoteAddr`, such as chi's `RealIP`. Where a header names who connected, no address is certain, unless you agree in the check that only your own proxy can write that header.
+- Behind `http.StripPrefix("/app", …)`, a block of `/admin` also closes `/app/admin`. An allow rule for some pages needs both ways to write a page under it, so put the guard outside `StripPrefix`.
+- With `guard.MiddlewareWith`, say how many proxies there are in `Proxies`; `MiddlewareFrom` can't. If you call `g.CheckRequest` yourself, fill in `Peer`, `Proxies` and `Header` of the `Request`.
+
+In a rules file of your own, where no check runs, you state how visitors reach the app:
+
+```json
+"access": {
+  "hops": 1,
+  "proxies": ["10.0.3.0/24"],
+  "rules": [
+    { "id": "close-admin", "do": "block", "paths": ["/admin"], "except": ["203.0.113.7"] },
+    { "id": "our-partner", "do": "allow", "ips": ["198.51.100.20"], "paths": ["/api/partner"], "until": "2027-03-31T00:00:00.000Z" }
+  ]
+}
+```
+
+`hops` is the same number as `TrustedProxyHops`, and `proxies` are the addresses that connect to your app. State them only if nobody
+can reach the app without going through those proxies; otherwise a visitor can pretend to be on the list. A rule that can't be
+read is skipped whole and reported, and the others still count.
 
 ## What a request carries
 
@@ -210,6 +274,9 @@ The guard never takes your app down:
 
 `Logf` receives these messages; without it they go to the standard logger. It is what `on_error` is in other Doxa guards.
 
+What a banned address or [a block of your own](#block-and-allow-rules) is refused is summed for 15 seconds, and is one event with
+a `count`.
+
 Findings are also written to `.doxa/shield-events.jsonl`, which `doxa shield report` reads (the Doxa command line, signed in). Past 10 MB it becomes
 `shield-events.jsonl.1` and a new one starts. `Report` replaces the file with your own function.
 
@@ -225,8 +292,9 @@ if err != nil {
 log.Fatal(http.ListenAndServe(":8080", g.Middleware(mux, true))) // true: behind one proxy
 ```
 
-`g.Metrics()`, `g.Banned()` and `g.Unban(address)` show what it does and lift a ban. Its middleware reads what
-a request carries as well. If you call `g.CheckRequest` yourself, give that text as the `Body` of the `Request`.
+`g.Metrics()`, `g.Banned()` and `g.Unban(address)` show what it does and lift every ban at an address.
+`guard.MiddlewareWith` takes options, `Fingerprint` among them. The middleware reads what a request carries as well. If
+you call `g.CheckRequest` yourself, give that text as the `Body` of the `Request`.
 
 ## What it does not do
 

@@ -308,13 +308,23 @@ func (l patterns) secret(path string) bool {
 			return true
 		}
 	}
-	return false
+	// Whoever writes a # in the request line gets the file before it from most apps.
+	before, _, more := strings.Cut(path, "#")
+	return more && l.secret(before)
 }
 
 var pageSeed = maphash.MakeSeed()
 
+// client is who is counted: an address (RateKey) and, when there is one, the TLS fingerprint of one client there.
+type client struct{ address, fingerprint string }
+
+func clientAt(ipText, fingerprint string) client {
+	ip, ok := parseIP(ipText)
+	return client{RateKey(ip, ok, ipText), fingerprint}
+}
+
 type behaviorState struct {
-	key      string
+	key      client
 	start    time.Time
 	counts   map[string]int
 	missing  map[uint64]bool // distinct pages, as hashes, so that long ones take no memory
@@ -324,12 +334,12 @@ type behaviorState struct {
 	banned   int           // its place in bans; only meaningful while quiet is nil
 }
 
-// behaviorStore is what a rule knows about each address. It is apart from the rule, so that new rules go on with it:
-// an update must not free a banned attacker. The addresses that are not banned are kept in the order they were last
-// seen and the bans by when they end, so making room never means looking through all of them.
+// behaviorStore is what a rule knows about each address, and about each client there with a fingerprint. It is apart from the
+// rule, so that new rules go on with it: an update must not free a banned attacker. Those that are not banned are kept in
+// the order they were last seen and the bans by when they end, so making room never means looking through all of them.
 type behaviorStore struct {
 	mu    sync.Mutex
-	state map[string]*behaviorState
+	state map[client]*behaviorState
 	quiet *list.List
 	bans  banHeap
 }
@@ -391,7 +401,7 @@ type behaviorTracker struct {
 }
 
 func newTracker(r Rule, lists patterns, now func() time.Time) *behaviorTracker {
-	t := &behaviorTracker{behaviorStore: &behaviorStore{state: map[string]*behaviorState{}, quiet: list.New()}, rule: r, lists: lists, now: now, watch: map[string]bool{}, limits: map[string]int{}}
+	t := &behaviorTracker{behaviorStore: &behaviorStore{state: map[client]*behaviorState{}, quiet: list.New()}, rule: r, lists: lists, now: now, watch: map[string]bool{}, limits: map[string]int{}}
 	for _, s := range r.Watch {
 		t.watch[s] = true
 	}
@@ -440,9 +450,7 @@ func (t *behaviorTracker) exempt(ipText string) bool {
 	return false
 }
 
-func (t *behaviorTracker) get(ipText string) *behaviorState {
-	ip, ok := parseIP(ipText)
-	key := RateKey(ip, ok, ipText)
+func (t *behaviorTracker) get(key client) *behaviorState {
 	now := t.now()
 	s := t.state[key]
 	if s == nil {
@@ -509,11 +517,16 @@ type verdict struct {
 	matched    string // the piece of the request that gives an attack away, as an event may hold it
 	quiet      bool
 	banStarted string
+	wide       bool // refused because the whole address is banned, whichever client this is
 }
 
-func (t *behaviorTracker) onRequest(ip, method, path, query, body string, skip []string) verdict {
-	if t.isBanned(ip) {
-		return verdict{block: true, detail: "banned", quiet: true}
+// onRequest is asked before the app answers. With a TLS fingerprint (fingerprint.go) an attack counts against, and bans,
+// that client at the address. What the app's own answers show (onResponse) always counts against the address: there the
+// number of tries is the attack, and a client that changes its fingerprint must not get a fresh count.
+func (t *behaviorTracker) onRequest(ip, fingerprint, method, path, query, body string, skip []string) verdict {
+	who := clientAt(ip, fingerprint)
+	if banned, wide := t.isBanned(ip, who); banned {
+		return verdict{block: true, detail: "banned", quiet: true, wide: wide}
 	}
 	// Without the lock, so that a long request keeps no other waiting.
 	signal, detail, matched := t.look(method, path, query, skip)
@@ -522,7 +535,7 @@ func (t *behaviorTracker) onRequest(ip, method, path, query, body string, skip [
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return verdict{block: true, detail: detail, matched: matched, banStarted: t.bump(t.get(ip), signal, ip)}
+	return verdict{block: true, detail: detail, matched: matched, banStarted: t.bump(t.get(who), signal, ip)}
 }
 
 // onBody looks for an attack in the text a request carries.
@@ -535,10 +548,16 @@ func (t *behaviorTracker) onBody(text string, skip []string) verdict {
 	return verdict{}
 }
 
-func (t *behaviorTracker) isBanned(ip string) bool {
+// isBanned says whether a client is refused, and whether that is because its whole address is (wide).
+func (t *behaviorTracker) isBanned(ip string, who client) (banned, wide bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.get(ip).banUntil.After(t.now()) && !t.exempt(ip)
+	banned = t.get(who).banUntil.After(t.now())
+	// Only looked up: a visit by one client is not a visit by the address, whose own count and place stay as they are.
+	if s := t.state[client{address: who.address}]; s != nil {
+		wide = s.banUntil.After(t.now())
+	}
+	return (banned || wide) && !t.exempt(ip), wide
 }
 
 // look says which signal a request's address and method give, if any, and what to call it in the event.
@@ -591,23 +610,28 @@ func (t *behaviorTracker) onResponse(ip, path string, status int, skip []string)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	s := t.get(ip)
+	s := t.get(clientAt(ip, ""))
 	if signal == "not_found" && len(s.missing) < 1000 {
 		s.missing[maphash.String(pageSeed, path)] = true
 	}
 	return t.bump(s, signal, ip)
 }
 
+// unban lifts every ban at an address: its own, and those of single clients there.
 func (t *behaviorTracker) unban(ipText string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	ip, ok := parseIP(ipText)
-	s, now := t.state[RateKey(ip, ok, ipText)], t.now()
-	if s == nil || !s.banUntil.After(now) {
-		return false
+	address, now := clientAt(ipText, "").address, t.now()
+	var there []*behaviorState // apart, because lifting a ban moves the others
+	for _, s := range t.bans {
+		if s.key.address == address && s.banUntil.After(now) {
+			there = append(there, s)
+		}
 	}
-	t.ban(s, time.Time{}, now)
-	return true
+	for _, s := range there {
+		t.ban(s, time.Time{}, now)
+	}
+	return len(there) > 0
 }
 
 func (t *behaviorTracker) banned() (out []Ban) {
@@ -616,7 +640,7 @@ func (t *behaviorTracker) banned() (out []Ban) {
 	now := t.now()
 	for _, s := range t.bans {
 		if s.banUntil.After(now) {
-			out = append(out, Ban{RuleID: t.rule.ID, Address: s.key, Until: s.banUntil.UTC(), Strikes: s.strikes})
+			out = append(out, Ban{RuleID: t.rule.ID, Address: s.key.address, Until: s.banUntil.UTC(), Strikes: s.strikes, Fingerprint: s.key.fingerprint})
 		}
 	}
 	slices.SortFunc(out, func(a, b Ban) int { return a.Until.Compare(b.Until) })

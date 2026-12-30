@@ -550,7 +550,7 @@ func judge(c Checker, r *http.Request, req *Request) (Decision, *longBody) {
 		return d, nil
 	}
 	b := &longBody{follow: f, rest: back, limit: f.limit()}
-	if d.Event == nil { // one event for each request
+	if d.Event == nil && d.Allowed == "" { // one event for each request, and of what the owner trusts only the size counts
 		b.look = newLooker(contentType, encoding, f)
 		b.whole = b.look
 	}
@@ -589,13 +589,13 @@ func judgeParsed(c Checker, r *http.Request, req *Request, f *Following, length 
 	if d.Block {
 		return d
 	}
-	watched := d.Event != nil
+	done := d.Event != nil || d.Allowed != ""
 	if over := f.size(length); over != nil {
 		if d = *over; d.Block {
 			return d
 		}
 	}
-	if watched || len(req.Body) < maxText {
+	if done || len(req.Body) < maxText {
 		return d
 	}
 	var found *Decision

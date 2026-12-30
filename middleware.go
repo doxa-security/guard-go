@@ -28,29 +28,56 @@ func Middleware(c Checker, next http.Handler, trustProxy bool) http.Handler {
 
 // MiddlewareBehind is Middleware for an app behind this many proxies.
 func MiddlewareBehind(c Checker, next http.Handler, proxies int) http.Handler {
-	return MiddlewareFrom(c, next, func(r *http.Request) string { return VisitorAddress(r, proxies) }, nil)
+	return MiddlewareWith(c, next, MiddlewareOptions{Proxies: proxies})
 }
 
 // VisitorAddress is ClientAddress for a request that came through this many proxies.
 func VisitorAddress(r *http.Request, proxies int) string {
-	remote := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(remote); err == nil {
-		remote = host
-	}
+	remote := hostOf(r.RemoteAddr)
 	if _, ok := parseIP(remote); !ok {
 		remote = "" // a Unix socket has no address: "@" would stand for every visitor
 	}
 	return ClientAddress(strings.Join(r.Header.Values("X-Forwarded-For"), ","), remote, proxies)
 }
 
-// MiddlewareFrom is Middleware with your own way to find the visitor's address. A panic in address or in the checker
-// lets the request through, and fault, when given, is told of it. The app's own panics are left alone: they count as a
-// 500 and go on to whoever handles them.
+// hostOf is an address without its port, when it has one.
+func hostOf(address string) string {
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		return host
+	}
+	return address
+}
+
+// MiddlewareFrom is Middleware with your own way to find the visitor's address: MiddlewareWith and only these two options.
+func MiddlewareFrom(c Checker, next http.Handler, address func(*http.Request) string, fault func(any)) http.Handler {
+	return MiddlewareWith(c, next, MiddlewareOptions{Address: address, Fault: fault})
+}
+
+// MiddlewareOptions is for MiddlewareWith. Every field is optional.
+type MiddlewareOptions struct {
+	// Proxies is how many proxies in front of the app are trusted: see VisitorAddress. The owner's allow rules need it to be
+	// right, also when Address finds the visitor.
+	Proxies int
+	// Address finds the visitor's address; nil goes by Proxies.
+	Address func(*http.Request) string
+	// Fault is told of a panic in Address or in the checker, after which the request goes through.
+	Fault func(any)
+	// Fingerprint says which header holds the client's TLS fingerprint, and which proxies to believe about it.
+	Fingerprint FingerprintSource
+}
+
+// MiddlewareWith is Middleware with options. A panic in Address or in the checker lets the request through, and Fault, when
+// given, is told of it. The app's own panics are left alone: they count as a 500 and go on to whoever handles them.
 //
 // It looks for attacks in what a request carries: the first 1 MB before the app starts, and the rest as the app reads it from
 // r.Body. The app gets every byte, unless there is an attack in the rest or it is over the limit in the rules: then reading
 // fails as if the visitor had left, and the visitor gets the block page when the app has not begun to answer.
-func MiddlewareFrom(c Checker, next http.Handler, address func(*http.Request) string, fault func(any)) http.Handler {
+func MiddlewareWith(c Checker, next http.Handler, o MiddlewareOptions) http.Handler {
+	address, fault, fingerprint := o.Address, o.Fault, o.Fingerprint.reader()
+	if address == nil {
+		address = func(r *http.Request) string { return VisitorAddress(r, o.Proxies) }
+	}
+	proxies := max(o.Proxies, 0)
 	safely := func(f func()) (ok bool) {
 		defer func() {
 			if p := recover(); p != nil && fault != nil {
@@ -69,7 +96,7 @@ func MiddlewareFrom(c Checker, next http.Handler, address func(*http.Request) st
 		defer func(body io.ReadCloser) { r.Body = body }(r.Body)
 		if !safely(func() {
 			path, query := RequestTarget(r)
-			req = Request{IP: address(r), Method: r.Method, Path: path, Query: query, UserAgent: r.UserAgent(), AcceptLanguage: r.Header.Get("Accept-Language")}
+			req = Request{IP: address(r), Method: r.Method, Path: path, Query: query, UserAgent: r.UserAgent(), AcceptLanguage: r.Header.Get("Accept-Language"), Fingerprint: fingerprint(r), Peer: r.RemoteAddr, Proxies: proxies, Header: r.Header, AppPath: r.URL.Path}
 			d, long = judge(c, r, &req)
 		}) {
 			next.ServeHTTP(w, r)

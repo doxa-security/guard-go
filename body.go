@@ -42,15 +42,20 @@ const streamWait = time.Second
 func (l patterns) inBody(text string) string { return l.bodyAttack(text).kind }
 
 func (l patterns) bodyAttack(text string) found {
-	raw := cut(text, maxText)
-	plain := unescapeJSON(raw)
 	var ways []string
-	for _, way := range []string{raw, plain, decodeAll(plain)} {
+	for _, way := range readings(text) {
 		if way = fold(way); !slices.Contains(ways, way) {
 			ways = append(ways, way)
 		}
 	}
 	return firstFound(l.bodies, ways)
+}
+
+// readings are the ways an app may read what was sent: as it came, without its JSON escapes, and as a form.
+func readings(text string) []string {
+	raw := cut(text, maxText)
+	plain := unescapeJSON(raw)
+	return slices.Compact([]string{raw, plain, decodeAll(plain)})
 }
 
 // unescapeJSON undoes JSON's escapes, so an attack can't hide as \u003cscript. What isn't an escape stays as it is.
@@ -112,6 +117,7 @@ var (
 	plainHead        = regexp.MustCompile(`^[\w-]+:[^\x00-\x08\x0a-\x1f]*(\r\n[\w-]+:[^\x00-\x08\x0a-\x1f]*)*$`)
 	blankLine        = regexp.MustCompile(`\n\r?\n`)
 	transferEncoding = regexp.MustCompile(`(?i)content-transfer-encoding\s*:\s*(base64|quoted-printable)`)
+	codedField       = regexp.MustCompile(`(?i)name\*`)
 	softBreak        = regexp.MustCompile(`=\r?\n`)
 )
 
@@ -295,6 +301,8 @@ func multipartText(b []byte, boundary string) (text string, sure bool) {
 			sure = false
 			addField(text) // first, so that a long part can't push it past the end
 		}
+		// Go's own parser puts a name together again that comes in pieces or in code: name*0="_met"; name*1="hod".
+		sure = sure && !codedField.Match(head)
 		switch {
 		case named && fileName.Match(head) && binary(value):
 			// It may be a file after all, such as one named my \"best\" photo.png: those have zero bytes, and by chance anything.
@@ -331,6 +339,9 @@ func uploadFields(b []byte, contentType string) string {
 			break
 		}
 		if part.FileName() == "" {
+			if strings.EqualFold(part.FormName(), "_method") { // a field that asks for another method is found by its name
+				out.WriteString("_method=")
+			}
 			_, _ = io.Copy(&out, io.LimitReader(part, int64(maxText/2-out.Len())))
 			out.WriteString("&\n")
 		}
@@ -361,18 +372,23 @@ func unwrapped(head, value []byte) []byte {
 		return nil
 	}
 	value = value[:min(len(value), maxText/2)]
+	var out []byte
+	if bytes.Contains(bytes.ToLower(head), []byte("method")) { // a field that asks for another method is found by its name
+		out = []byte("_method=")
+	}
 	if bytes.EqualFold(how[1], []byte("base64")) {
 		plain := base64Letters(value)
 		if len(plain)%4 == 1 {
 			plain = plain[:len(plain)-1]
 		}
-		out, _ := base64.RawStdEncoding.DecodeString(string(plain))
+		text, _ := base64.RawStdEncoding.DecodeString(string(plain))
+		out = append(out, text...)
 		if first, _, more := bytes.Cut(value, []byte("=")); more { // some parsers stop there, others read on
 			out = append(append(out, "&\n"...), unwrapped(head, first)...)
 		}
 		return out
 	}
-	return unquoted(value)
+	return append(out, unquoted(value)...)
 }
 
 func base64Letters(b []byte) []byte {
